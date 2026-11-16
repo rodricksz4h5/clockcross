@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
@@ -40,6 +41,11 @@ class Options:
     resets: Dict[str, str] = field(default_factory=dict)       # port glob -> clock name
     constants: Dict[str, int] = field(default_factory=dict)    # net -> 0/1
     static: List[str] = field(default_factory=list)            # signal globs
+    # Filled from an SDC file.  When sdc_clocks is not empty, two of those
+    # clocks are asynchronous only if the pair is listed in async_pairs.
+    sdc_clocks: Set[str] = field(default_factory=set)
+    async_pairs: Set[FrozenSet[str]] = field(default_factory=set)
+    exclusive_pairs: Set[FrozenSet[str]] = field(default_factory=set)
 
 
 @dataclass
@@ -54,6 +60,7 @@ class Finding:
     src_loc: str = ""
     dst_loc: str = ""
     detail: str = ""
+    sources: List[str] = field(default_factory=list)
     waived: bool = False
     waive_reason: str = ""
 
@@ -99,6 +106,13 @@ class Crossing:
     bits: int
     status: str        # synchronized | gray | qualified | violation
     detail: str = ""
+    src_bits: Set[int] = field(default_factory=set, repr=False)
+    dst_count: int = 1
+
+    def to_dict(self) -> dict:
+        return {"from": self.src, "to": self.dst, "from_domain": self.src_domain,
+                "to_domain": self.dst_domain, "bits": self.bits, "status": self.status,
+                "detail": self.detail}
 
 
 @dataclass
@@ -125,7 +139,25 @@ def loc_of(src: str) -> str:
     if not head:
         return src
     line = tail.split(".")[0].split("-")[0]
-    return f"{head}:{line}"
+    return f"{_relative(head)}:{line}"
+
+
+_rel_cache: Dict[str, str] = {}
+
+
+def _relative(path: str) -> str:
+    """Show paths below the working directory relative to it."""
+    if path not in _rel_cache:
+        out = path
+        if os.path.isabs(path):
+            try:
+                rel = os.path.relpath(path)
+                if not rel.startswith(".."):
+                    out = rel
+            except ValueError:
+                pass
+        _rel_cache[path] = out.replace("\\", "/")
+    return _rel_cache[path]
 
 
 class Analyzer:
@@ -145,6 +177,7 @@ class Analyzer:
         self._cone: Dict[int, FrozenSet[int]] = {}
         self._vcone: Dict[int, FrozenSet[int]] = {}
         self._tree: Dict[int, Tuple[FrozenSet[int], bool]] = {}
+        self._async_memo: Dict[tuple, bool] = {}
         self._sel_only: Dict[int, FrozenSet[int]] = {}
         self._muxed: Dict[int, bool] = {}
         self._src_dom: Dict[int, Optional[Domain]] = {}
@@ -158,6 +191,7 @@ class Analyzer:
         self.chains: Dict[int, Chain] = {}           # head q bit -> chain
         self._stage_of: Dict[int, Tuple[Chain, int]] = {}
         self._gray: Dict[str, Optional[str]] = {}
+        self._gray_why: Dict[str, str] = {}
         self._sigcache: Dict[int, Tuple[str, int, int]] = {}
 
     # ================================================================ set-up
@@ -185,6 +219,8 @@ class Analyzer:
     def _setup(self) -> None:
         o = self.o
         for name, net in o.clocks.items():
+            if not net:
+                continue                    # virtual clock: a name only
             bits = self._resolve_net(net)
             if not bits:
                 self.notes.append(f"clock '{name}': net '{net}' not found in design")
@@ -217,9 +253,23 @@ class Analyzer:
     def is_async(self, a: Optional[Domain], b: Optional[Domain]) -> bool:
         if not a or not b or a == b:
             return False
-        ga = {self._find(r) for r in a}
-        gb = {self._find(r) for r in b}
-        return not (len(ga) == 1 and ga == gb)
+        key = (a, b)
+        if key in self._async_memo:
+            return self._async_memo[key]
+        res = False
+        for r1 in a:
+            for r2 in b:
+                if r1 == r2 or self._find(r1) == self._find(r2):
+                    continue
+                pair = frozenset((r1, r2))
+                if pair in self.o.exclusive_pairs:
+                    continue
+                if r1 in self.o.sdc_clocks and r2 in self.o.sdc_clocks \
+                        and pair not in self.o.async_pairs:
+                    continue
+                res = True              # a muxed clock is unsafe if any choice is
+        self._async_memo[key] = res
+        return res
 
     # ====================================================== constants / trees
 
@@ -272,6 +322,8 @@ class Analyzer:
         if t in ("$mux", "$_MUX_"):
             A, B, S = self._mux_pins(cell, idx)
             s = self.cval(S)
+            if s is None and (A == "x" or B == "x"):
+                s = 1 if A == "x" else 0     # a don't-care branch is never chosen
             if s is not None:
                 pick = B if s else A
                 return [] if (is_const(pick) or self.cval(pick) is not None) else [pick]
@@ -593,6 +645,62 @@ class Analyzer:
             return memo[b]
         return rec(start)
 
+    _SAME = {"$and", "$or", "$logic_and", "$logic_or", "$reduce_and", "$reduce_or",
+             "$reduce_bool", "$_AND_", "$_OR_", "$pos", "$buf", "$_BUF_"}
+    _FLIP = {"$not", "$logic_not", "$_NOT_", "$_NAND_", "$_NOR_"}
+
+    def monotone(self, pins: List[int], target: int) -> bool:
+        """True if every path from ``target`` to the pins has the same known
+        polarity.  The function is then unate in the source, so one edge on
+        the source gives at most one edge at the flop: reset, set and enable
+        priority logic has this shape and cannot glitch on the crossing."""
+        memo: Dict[int, FrozenSet[str]] = {}
+
+        def flip(ps: FrozenSet[str]) -> FrozenSet[str]:
+            return frozenset({"+": "-", "-": "+"}.get(p, "?") for p in ps)
+
+        def rec(b: Bit) -> FrozenSet[str]:
+            if is_const(b):
+                return EMPTY
+            if b == target:
+                return frozenset("+")
+            if b in memo:
+                return memo[b]
+            memo[b] = EMPTY
+            if b < 0 or self.is_source(b) or target not in self.cone(b):
+                return EMPTY
+            cell, port, idx = self.nl.driver[b]
+            t = cell.type
+            acc: Set[str] = set()
+            if t in ("$mux", "$_MUX_"):
+                A, B, S = self._mux_pins(cell, idx)
+                acc |= rec(A) | rec(B)
+                ps = EMPTY if (A == "x" or B == "x") else rec(S)
+                if ps:
+                    va, vb = self.cval(A), self.cval(B)
+                    if va == 0 or vb == 1:
+                        acc |= ps if not (va == 1 or vb == 0) else frozenset("?")
+                    elif va == 1 or vb == 0:
+                        acc |= flip(ps)
+                    else:
+                        acc.add("?")
+            elif t in self._SAME:
+                for d in self.live_deps(b):
+                    acc |= rec(d)
+            elif t in self._FLIP:
+                for d in self.live_deps(b):
+                    acc |= flip(rec(d))
+            else:
+                if any(rec(d) for d in self._data_deps(b)):
+                    acc.add("?")
+            memo[b] = frozenset(acc)
+            return memo[b]
+
+        total: Set[str] = set()
+        for p in pins:
+            total |= rec(p)
+        return total in ({"+"}, {"-"})
+
     # ========================================================== synchronizers
 
     def fwd_endpoints(self, b: int, limit: int = 3) -> Set[tuple]:
@@ -859,7 +967,9 @@ class Analyzer:
 
     def src_loc(self, b: int) -> str:
         if b in self.nl.qbit:
-            return loc_of(self.nl.qbit[b][0].cell.src)
+            loc = loc_of(self.nl.qbit[b][0].cell.src)
+            if loc:
+                return loc
         if b >= 0:
             return loc_of(self.nl.net_src(self.sig(b)[0]))
         return ""
@@ -910,7 +1020,7 @@ class Analyzer:
                 n = 0
                 for p in self.pins(s, i):
                     n += self.npaths(p, src) if p >= 0 else (1 if p == src else 0)
-                if n == 1:
+                if n == 1 or (src >= 0 and self.monotone(self.pins(s, i), src)):
                     info["clean"] = True
                     edges = {self._seq_by_id[id(nl.qbit[q][0])].clk_neg for q in stages}
                     ch = Chain(stages, src, self.src_domain(src), dst, mixed_edges=len(edges) > 1)
@@ -951,6 +1061,7 @@ class Analyzer:
                 record("qualified", qual, s, i, dst)
 
         self._emit_crossings(records)
+        self._merge_per_bit_synchronizers()
         self._check_bus_and_reconvergence()
         self._check_fanout()
 
@@ -966,8 +1077,11 @@ class Analyzer:
             nbits = max(len(r["src"]), len(r["dst"]))
             sloc = self.src_loc(r["srcbit"])
             dloc = loc_of(s.cell.src)
+            if not dloc and dst_bits:
+                dloc = loc_of(self.nl.net_src(self.sig(dst_bits[0])[0]))
             common = dict(src=src_desc, dst=dst_desc, src_domain=sd, dst_domain=dd,
-                          src_loc=sloc, dst_loc=dloc)
+                          src_loc=sloc, dst_loc=dloc,
+                          sources=sorted({self.sig(b)[0] for b in r["src"]}))
             if kind == "sync":
                 status, detail = "synchronized", f"{r['stages']}-flop synchronizer"
                 heads = [q for q in dst_bits if q in self.chains]
@@ -975,7 +1089,8 @@ class Analyzer:
                     detail += ", capture gated by synchronized control"
                 if any(self.chains[q].mixed_edges for q in heads):
                     detail += ", stages on opposite clock edges"
-                self.crossings.append(Crossing(src_desc, dst_desc, sd, dd, nbits, status, detail))
+                self.crossings.append(Crossing(src_desc, dst_desc, sd, dd, nbits, status, detail,
+                                               set(r["src"])))
             elif kind == "qualified":
                 self.crossings.append(Crossing(src_desc, dst_desc, sd, dd, nbits, "qualified",
                                                "gated by synchronized control"))
@@ -1007,6 +1122,29 @@ class Analyzer:
                           f"FIFO for multi-bit data.",
                           **common)
 
+    def _merge_per_bit_synchronizers(self) -> None:
+        """A bus that goes through one synchronizer instance per bit is one
+        crossing for the reader, not one row per bit."""
+        groups: Dict[tuple, List[Crossing]] = defaultdict(list)
+        keep: List[Crossing] = []
+        for c in self.crossings:
+            if c.status == "synchronized" and c.src_bits:
+                owner = self.sig(next(iter(c.src_bits)))[0]
+                groups[(owner, c.src_domain, c.dst_domain, c.detail)].append(c)
+            else:
+                keep.append(c)
+        for (owner, sd, dd, detail), cs in groups.items():
+            if len(cs) == 1:
+                keep.append(cs[0])
+                continue
+            bits: Set[int] = set()
+            for c in cs:
+                bits |= c.src_bits
+            first = min(c.dst for c in cs)
+            keep.append(Crossing(self.describe(bits), first, sd, dd, len(bits), "synchronized",
+                                 detail, bits, len(cs)))
+        self.crossings = keep
+
     # -------------------------------------------------- bus / reconvergence
 
     def tailset(self, q: int, depth: int) -> FrozenSet[int]:
@@ -1016,9 +1154,19 @@ class Analyzer:
             return self._tailset[key]
         self._tailset[key] = EMPTY
         s, i = self.nl.qbit[q]
-        res = self._tails_in(self.pin_cone(s, i), self.domain_of(s), depth)
+        res = self._tails_in(self.pin_values(s, i), self.domain_of(s), depth)
         self._tailset[key] = res
         return res
+
+    def pin_values(self, s: Seq, i: int) -> FrozenSet[int]:
+        """Sources whose values are combined into position ``i``.  Signals that
+        only act as its reset, enable or mux select are left out: a control
+        meeting data is the normal shape of gated logic, not a reconvergence."""
+        acc: Set[int] = set()
+        for b in (s.data[i] if i < len(s.data) else []):
+            if not is_const(b):
+                acc |= self.value_cone(b)
+        return frozenset(acc)
 
     def _tails_in(self, cone: FrozenSet[int], dom: Optional[Domain], depth: int) -> FrozenSet[int]:
         res: Set[int] = set()
@@ -1043,8 +1191,8 @@ class Analyzer:
         for s in nl.seqs:
             dom = self.domain_of(s)
             for i in range(max(len(s.q), len(s.data))):
-                cone = self.pin_cone(s, i)
-                if not cone:
+                cone = self.pin_values(s, i)
+                if len(cone) < 2:
                     continue
                 sinks.append((self.sink_name(s, i)[0], loc_of(s.cell.src), cone, dom))
         for pname, (direction, bits) in nl.ports.items():
@@ -1052,12 +1200,14 @@ class Analyzer:
                 continue
             for b in bits:
                 if not is_const(b):
-                    sinks.append((f"output {pname}", loc_of(nl.net_src(pname)), self.cone(b), None))
+                    sinks.append((f"output {pname}", loc_of(nl.net_src(pname)),
+                                  self.value_cone(b), None))
 
         bus_seen: Dict[tuple, dict] = {}
         recon_seen: Dict[tuple, dict] = {}
         for sink, sloc, cone, dom in sinks:
-            heads = self._tails_in(cone, dom, self.o.reconv_depth)
+            # an output port only adds what its own combinational logic combines
+            heads = self._tails_in(cone, dom, self.o.reconv_depth if dom else 0)
             if len(heads) < 2:
                 continue
             groups: Dict[tuple, Dict[str, List[Chain]]] = defaultdict(lambda: defaultdict(list))
@@ -1092,12 +1242,14 @@ class Analyzer:
         for (owner, _), e in sorted(bus_seen.items()):
             desc = self.describe(e["bits"])
             more = f" and {e['n'] - 1} other place(s)" if e["n"] > 1 else ""
+            why = self.gray_reason(next(iter(e["bits"])))
+            why = f" The value is not Gray coded: {why}." if why else ""
             self._add("CDC-BUS",
                       f"{len(e['bits'])} bits of '{desc}' ({dname(e['sd'])}) pass through separate "
                       f"synchronizers into {dname(e['dd'])} and are used together at "
                       f"'{e['sink']}'{more}. Each bit can arrive in a different cycle, so the "
-                      f"combined value may never have existed. Gray-code the value, or send it "
-                      f"with a handshake or an asynchronous FIFO.",
+                      f"combined value may never have existed.{why} Gray-code the value, or "
+                      f"send it with a handshake or an asynchronous FIFO.",
                       src=desc, dst=e["sink"], src_domain=dname(e["sd"]), dst_domain=dname(e["dd"]),
                       src_loc=self.src_loc(next(iter(e["bits"]))), dst_loc=e["loc"])
             for c in self.crossings:
@@ -1155,11 +1307,58 @@ class Analyzer:
         """Text describing why the register holding ``b`` is Gray coded, or None."""
         if b not in self.nl.qbit:
             return None
-        s, _ = self.nl.qbit[b]
+        return self._gray_of(self.nl.qbit[b][0], 3)
+
+    def gray_reason(self, b: int) -> str:
+        """Why the register holding ``b`` is not accepted as Gray coded."""
+        if b not in self.nl.qbit:
+            return ""
+        return self._gray_why.get(self.nl.qbit[b][0].cell.name, "")
+
+    def _gray_of(self, s: Seq, depth: int) -> Optional[str]:
         key = s.cell.name
-        if key not in self._gray:
-            self._gray[key] = self._gray_check(s, 2)
-        return self._gray[key]
+        if key in self._gray:
+            return self._gray[key]
+        self._gray[key] = None
+        ev: Optional[str] = None
+        copied = self._copy_source(s)
+        if copied is not None and depth > 0:
+            ev = self._gray_of(copied, depth - 1)       # a registered copy stays Gray
+            if ev is None:
+                self._gray_why[key] = self._gray_why.get(copied.cell.name, "")
+        else:
+            from .gray import prove_gray
+            res = prove_gray(self, s)
+            if res.verdict == "proven":
+                ev = f"Gray coded ({res.text})"
+            elif res.verdict == "refuted" and res.exact:
+                self._gray_why[key] = res.text
+            else:
+                ev = self._gray_check(s, 0)
+                if ev is None:
+                    self._gray_why[key] = res.text if res.verdict == "refuted" else ""
+        self._gray[key] = ev
+        return ev
+
+    def _copy_source(self, s: Seq) -> Optional[Seq]:
+        """The register ``s`` copies bit for bit, if it is such a copy."""
+        n = len(s.q)
+        if s.kind != "ff" or n < 2:
+            return None
+        src: Optional[Seq] = None
+        for i in range(n):
+            if not s.data[i]:
+                return None
+            d = self._strip(s.data[i][0], s.q[i])
+            if is_const(d) or d not in self.nl.qbit:
+                return None
+            owner, j = self.nl.qbit[d]
+            if j != i or owner is s or len(owner.q) != n or (src is not None and owner is not src):
+                return None
+            src = owner
+        if src is not None and self.domain_of(src) != self.domain_of(s):
+            return None
+        return src
 
     def _strip(self, bit: Bit, self_q: Bit) -> Optional[Bit]:
         """Skip reset and hold muxes in front of a register input."""
@@ -1232,8 +1431,8 @@ class Analyzer:
             else:
                 return None
         counted = self._is_counter_value(x)
-        return "Gray coded (binary-to-Gray encoder on a counter)" if counted else \
-               "Gray coded (binary-to-Gray encoder)"
+        return "Gray coded (binary-to-Gray encoder on a counter, by structure)" if counted else \
+               "Gray coded (binary-to-Gray encoder, by structure)"
 
     def _is_counter_value(self, x: List[Optional[Bit]]) -> bool:
         """True if the bits are produced by an adder, possibly behind muxes."""

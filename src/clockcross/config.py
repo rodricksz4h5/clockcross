@@ -49,12 +49,13 @@ class Config:
     defines: Dict[str, str] = field(default_factory=dict)
     parameters: Dict[str, str] = field(default_factory=dict)
     frontend: str = "auto"
+    sdc: Optional[str] = None
     fail_on: str = "error"
     options: Options = field(default_factory=Options)
     waivers: List[Waiver] = field(default_factory=list)
 
 
-_TOP_KEYS = {"top", "files", "include_dirs", "defines", "parameters", "frontend", "fail_on",
+_TOP_KEYS = {"sdc", "top", "files", "include_dirs", "defines", "parameters", "frontend", "fail_on",
              "options", "clocks", "synchronous", "inputs", "resets", "constants", "static",
              "waive"}
 _OPTION_KEYS = {"min_sync_stages", "reconvergence_depth", "qualifier_depth"}
@@ -83,6 +84,7 @@ def load_config(path: str) -> Config:
     cfg.defines = {str(k): str(v) for k, v in data.get("defines", {}).items()}
     cfg.parameters = {str(k): str(v) for k, v in data.get("parameters", {}).items()}
     cfg.frontend = data.get("frontend", "auto")
+    cfg.sdc = rel(data["sdc"]) if data.get("sdc") else None
     cfg.fail_on = data.get("fail_on", "error")
     if cfg.fail_on not in ("error", "warning", "info", "never"):
         raise ConfigError(f"{path}: fail_on must be error, warning, info or never")

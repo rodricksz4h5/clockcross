@@ -60,7 +60,7 @@ def _tail_script(top: str) -> List[str]:
         f"hierarchy -top {top}",
         "proc",
         "flatten",
-        "opt_expr",
+        "opt_expr -mux_undef",
         "opt_clean",
         "write_json out.json",
     ]
@@ -138,7 +138,7 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
     if not attempts:
         raise FrontendError(f"unknown frontend '{src.frontend}'")
 
-    errors: List[str] = []
+    errors: List[Tuple[str, str]] = []
     slang_failed = False
     for name, make in attempts:
         if name == "slang" and slang_failed:
@@ -158,5 +158,12 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
             continue                      # no slang plugin here: try the next option
         if name == "slang":
             slang_failed = True
-        errors.append(f"[{name} reader]\n{err}")
-    raise FrontendError("Yosys could not read the design", "\n".join(errors))
+        errors.append((name, err))
+    # When the SystemVerilog reader ran, its messages are the useful ones; the
+    # Verilog reader mostly fails on syntax it does not support.
+    shown = [e for e in errors if e[0] == "slang"] or errors
+    text = "\n".join(err for _, err in shown)
+    if "unknown module" in text:
+        text += ("\nhint: add the source file that defines the missing module, or an empty "
+                 "module with the same ports to treat it as a black box")
+    raise FrontendError("Yosys could not read the design", text)

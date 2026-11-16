@@ -12,6 +12,7 @@ from .config import Config, ConfigError, apply_waivers, load_config
 from .frontend import FrontendError, Sources, synthesize
 from .netlist import NetlistError, load
 from .report import failed, json_report, sarif_report, text_report
+from .sdc import SdcError, load_sdc
 
 
 def _kv(items: List[str], what: str) -> dict:
@@ -41,6 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="top-level parameter override (repeatable)")
     p.add_argument("--frontend", choices=["auto", "slang", "verilog"],
                    help="Yosys reader: slang (full SystemVerilog) or the built-in Verilog one")
+    p.add_argument("--sdc", action="append", default=[], metavar="FILE",
+                   help="SDC constraints: clocks, clock groups, input delays, case analysis")
     p.add_argument("--clock", action="append", default=[], metavar="NAME=NET",
                    help="declare a clock on a net (repeatable)")
     p.add_argument("--sync", action="append", default=[], metavar="CLK,CLK,...",
@@ -59,6 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fail-on", choices=["error", "warning", "info", "never"],
                    help="lowest severity that makes the exit code 1 (default error)")
     p.add_argument("--show-waived", action="store_true", help="list waived findings too")
+    p.add_argument("--crossings", action="store_true",
+                   help="list every crossing even when there are many")
     p.add_argument("--no-color", action="store_true")
     p.add_argument("--keep", metavar="DIR", help="keep the Yosys script, log and netlist here")
     p.add_argument("--rules", action="store_true", help="list the rules and exit")
@@ -85,6 +90,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         top = args.top or cfg.top
         o = cfg.options
+        sdc_notes: List[str] = []
+        for path in ([cfg.sdc] if cfg.sdc else []) + args.sdc:
+            sdc = load_sdc(path)
+            o.clocks.update(sdc.clocks)
+            o.sdc_clocks |= set(sdc.clocks)
+            o.async_pairs |= sdc.async_pairs
+            o.exclusive_pairs |= sdc.exclusive_pairs
+            o.inputs.update(sdc.inputs)
+            o.constants.update(sdc.constants)
+            sdc_notes += sdc.notes
         o.clocks.update(_kv(args.clock, "--clock"))
         o.inputs.update(_kv(args.input, "--input"))
         o.resets.update(_kv(args.reset, "--reset"))
@@ -115,14 +130,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             netlist_path, front_notes = synthesize(src, keep_dir=args.keep)
 
         res = analyze(load(netlist_path, top), o)
-        res.notes += front_notes
+        res.notes += front_notes + sdc_notes
         res.notes += apply_waivers(res.findings, cfg.waivers)
     except FrontendError as e:
         print(f"clockcross: {e}", file=sys.stderr)
         if e.log:
             print(e.log, file=sys.stderr)
         return 2
-    except (ConfigError, NetlistError, OSError) as e:
+    except (ConfigError, NetlistError, SdcError, OSError) as e:
         print(f"clockcross: {e}", file=sys.stderr)
         return 2
 
@@ -133,7 +148,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         color = (not args.no_color and not args.output and sys.stdout.isatty()
                  and not os.environ.get("NO_COLOR"))
-        text = text_report(res, color=color, fail_on=fail_on, show_waived=args.show_waived)
+        text = text_report(res, color=color, fail_on=fail_on, show_waived=args.show_waived,
+                           all_crossings=args.crossings)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text)

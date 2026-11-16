@@ -37,8 +37,39 @@ def failed(findings: List[Finding], fail_on: str) -> bool:
     return c[ERROR] + c[WARNING] + c[INFO] > 0
 
 
+def _clip(s: str, n: int) -> str:
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def _dst(c) -> str:
+    return c.dst if c.dst_count <= 1 else f"{c.dst} (+{c.dst_count - 1} more)"
+
+
+def hints(findings: List[Finding], limit: int = 5) -> List[str]:
+    """Point at the few signals behind most errors.  Long reports usually
+    come from a handful of configuration registers or one missing constraint."""
+    by_src: Dict[str, int] = defaultdict(int)
+    for f in findings:
+        if f.waived or f.rule not in ("CDC-UNSYNC", "CDC-GLITCH"):
+            continue
+        for s in f.sources:
+            by_src[s] += 1
+    top = sorted(((n, s) for s, n in by_src.items() if n >= 3), key=lambda x: (-x[0], x[1]))
+    if not top:
+        return []
+    out = ["Most errors start from a few signals. If one of them only changes while the "
+           "receiving logic is idle (a configuration register, a mode pin), declare it static "
+           "and its crossings are no longer reported:"]
+    for n, s in top[:limit]:
+        out.append(f"    --static '{s}'   ({n} errors)")
+    if len(top) > limit:
+        out.append(f"    and {len(top) - limit} more signal(s) with 3 or more errors each")
+    return out
+
+
 def text_report(res: Result, color: bool = False, fail_on: str = "error",
-                show_waived: bool = False, width: int = 96) -> str:
+                show_waived: bool = False, width: int = 96,
+                all_crossings: bool = False) -> str:
     def paint(s: str, code: str) -> str:
         return f"{code}{s}{_RESET}" if color else s
 
@@ -73,15 +104,26 @@ def text_report(res: Result, color: bool = False, fail_on: str = "error",
     pairs = defaultdict(list)
     for c in res.crossings:
         pairs[(c.src_domain, c.dst_domain)].append(c)
+    full = all_crossings or len(res.crossings) <= 40
     for (sd, dd) in sorted(pairs):
         cs = pairs[(sd, dd)]
-        bad = sum(1 for c in cs if c.status == "violation")
-        out.append(f"  {sd} -> {dd}" + (paint(f"  {bad} violation(s)", _COLOR[ERROR]) if bad else ""))
-        sw = min(max(len(c.src) for c in cs), 38)
-        dw = min(max(len(c.dst) for c in cs), 38)
+        tally: Dict[str, int] = defaultdict(int)
+        for c in cs:
+            tally[c.status] += 1
+        summary = ", ".join(
+            paint(f"{tally[k]} {k}", _STATUS_COLOR[k] if k == "violation" else "")
+            for k in ("violation", "synchronized", "gray", "qualified") if tally[k])
+        out.append(f"  {sd} -> {dd}  ({summary})")
+        if not full:
+            continue
+        sw = min(max(len(c.src) for c in cs), 40)
+        dw = min(max(len(_dst(c)) for c in cs), 40)
         for c in sorted(cs, key=lambda c: (c.status != "violation", c.src, c.dst)):
             status = paint(f"{c.status:<12}", _STATUS_COLOR.get(c.status, ""))
-            out.append(f"    {c.src:<{sw}}  ->  {c.dst:<{dw}}  {status}  {c.detail}")
+            out.append(f"    {_clip(c.src, 40):<{sw}}  ->  {_clip(_dst(c), 40):<{dw}}  "
+                       f"{status}  {c.detail}".rstrip())
+    if not full:
+        out.append("  (--crossings lists every crossing)")
     out.append("")
 
     c = counts(res.findings)
@@ -104,6 +146,14 @@ def text_report(res: Result, color: bool = False, fail_on: str = "error",
         if f.waived:
             out.append(paint(f"    waived: {f.waive_reason}", _DIM))
     out.append("")
+
+    hs = hints(res.findings)
+    if hs:
+        out.append(paint("Hints", _BOLD))
+        for line in textwrap.wrap(hs[0], width=width - 2):
+            out.append("  " + line)
+        out.extend(hs[1:])
+        out.append("")
 
     if res.notes:
         out.append(paint("Notes", _BOLD))
@@ -128,7 +178,8 @@ def json_report(res: Result, fail_on: str = "error") -> str:
         "summary": counts(res.findings),
         "stats": res.stats,
         "domains": res.domains,
-        "crossings": [vars(c) for c in res.crossings],
+        "crossings": [c.to_dict() for c in res.crossings],
+        "hints": hints(res.findings),
         "findings": [f.to_dict() for f in res.findings],
         "notes": res.notes,
     }

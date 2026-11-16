@@ -87,7 +87,7 @@ def test_handshake_data_is_qualified(check):
 def test_gray_bus_is_recognised(check):
     res = check("cdc.sv", "ok_gray_bus")
     (c,) = res.crossings
-    assert c.status == "gray" and "counter" in c.detail
+    assert c.status == "gray" and "proven over 16 reachable values" in c.detail
 
 
 def test_fifo_crossings(check):
