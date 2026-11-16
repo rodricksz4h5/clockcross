@@ -34,7 +34,7 @@ RULES = {
 class Options:
     min_stages: int = 2
     reconv_depth: int = 1
-    qualifier_depth: int = 3
+    qualifier_depth: int = 2
     clocks: Dict[str, str] = field(default_factory=dict)       # name -> net
     synchronous: List[List[str]] = field(default_factory=list)  # groups of clock names
     inputs: Dict[str, str] = field(default_factory=dict)       # port glob -> clock name
@@ -810,7 +810,10 @@ class Analyzer:
     # ========================================================== qualification
 
     def lineage(self, b: Bit, dst: Domain, depth: int) -> FrozenSet:
-        """Source domains whose synchronized control signals feed ``b``."""
+        """Synchronized control signals feeding ``b``.
+
+        Each entry is (source domain, source signal, single-bit?) for one
+        synchronizer whose output reaches ``b`` within ``depth`` flops."""
         if is_const(b) or b < 0:
             return EMPTY
         key = (b, dst, depth)
@@ -825,8 +828,9 @@ class Analyzer:
                 st = self._stage_of.get(b)
                 if st is not None:
                     chain, k = st
-                    if k >= self.o.min_stages - 1:
-                        res.add(chain.src_dom)
+                    if k >= self.o.min_stages - 1 and not self._reset_only(chain.src):
+                        name, _, width = self.sig(chain.src) if chain.src >= 0 else ("", 0, 0)
+                        res.add((chain.src_dom, name, width == 1))
                 elif depth > 0:
                     for p in self.pins(s, i):
                         res |= self.lineage(p, dst, depth - 1)
@@ -837,12 +841,42 @@ class Analyzer:
         self._lineage[key] = out
         return out
 
-    def _covered(self, src: int, lin: FrozenSet) -> bool:
+    def _reset_only(self, b: int) -> bool:
+        """True for a flop that loads a constant and so only moves on reset.
+
+        Its synchronized copy tells the other side about a reset, not about
+        when data is stable, so it cannot qualify a data crossing."""
+        if b not in self.nl.qbit:
+            return False
+        s, i = self.nl.qbit[b]
+        if s.kind != "ff" or i >= len(s.data):
+            return False
+        return all(self.cval(d) is not None for d in s.data[i])
+
+    def _covered(self, src: int, lin: FrozenSet, as_control: bool = False) -> bool:
+        """Does one of the synchronized controls in ``lin`` qualify ``src``?
+
+        A control cannot vouch for another bit of its own signal (a pointer
+        bit that skipped its synchronizer is not made safe by its siblings).
+        A source that is itself used as a control, deciding what the
+        destination does rather than being captured as data, needs a
+        single-bit handshake-style control: a synchronized pointer says how
+        much data is there, not that some other signal is holding still."""
         sd = self.src_domain(src)
-        return any(not self.is_async(sd, l) for l in lin)
+        owner = self.sig(src)[0] if src >= 0 else None
+        for dom, name, single in lin:
+            if self.is_async(sd, dom) or name == owner:
+                continue
+            if single or not as_control:
+                return True
+        return False
 
     def unq(self, b: Bit, dst: Domain) -> FrozenSet[int]:
         """Asynchronous sources reaching ``b`` that no synchronized control gates."""
+        return frozenset(s for s, _ in self._unq2(b, dst))
+
+    def _unq2(self, b: Bit, dst: Domain) -> FrozenSet[Tuple[int, bool]]:
+        """As ``unq``, each source tagged with whether it arrives as a control."""
         if is_const(b):
             return EMPTY
         key = (b, dst)
@@ -850,10 +884,19 @@ class Analyzer:
             return self._unq[key]
         self._unq[key] = EMPTY
         qd = self.o.qualifier_depth
-        res: Set[int] = set()
+        res: Set[Tuple[int, bool]] = set()
+
+        def control(bit: Bit) -> None:
+            res.update((s, True) for s, _ in self._unq2(bit, dst))
+
+        def gated(bit: Bit, lin: FrozenSet) -> None:
+            for s, c in self._unq2(bit, dst):
+                if not self._covered(s, lin, c):
+                    res.add((s, c))
+
         if b < 0 or self.is_source(b):
             if self.is_async(self.src_domain(b), dst):
-                res.add(b)
+                res.add((b, False))
         elif self.cval(b) is None:
             cell, port, idx = self.nl.driver[b]
             t = cell.type
@@ -862,19 +905,17 @@ class Analyzer:
                 addr = self.live_deps(b)
                 lin: Set = set()
                 for a in addr:
-                    res |= self.unq(a, dst)
+                    control(a)
                     lin |= self.lineage(a, dst, qd)
                 for m in self._mem_src.get(mem, []):
                     if self.is_async(self.src_domain(m), dst) and not self._covered(m, frozenset(lin)):
-                        res.add(m)
+                        res.add((m, False))
             elif t in ("$mux", "$_MUX_") and self.cval(self._mux_pins(cell, idx)[2]) is None:
                 A, B, S = self._mux_pins(cell, idx)
                 lin = self.lineage(S, dst, qd)
-                res |= self.unq(S, dst)
-                for dbit in (A, B):
-                    for s in self.unq(dbit, dst):
-                        if not self._covered(s, lin):
-                            res.add(s)
+                control(S)
+                gated(A, lin)
+                gated(B, lin)
             elif t == "$pmux":
                 c = cell.conns
                 w = len(c["A"])
@@ -882,16 +923,12 @@ class Analyzer:
                 for k, sbit in enumerate(c["S"]):
                     lin = self.lineage(sbit, dst, qd)
                     all_lin |= lin
-                    res |= self.unq(sbit, dst)
-                    for s in self.unq(c["B"][k * w + idx], dst):
-                        if not self._covered(s, lin):
-                            res.add(s)
-                for s in self.unq(c["A"][idx], dst):
-                    if not self._covered(s, frozenset(all_lin)):
-                        res.add(s)
+                    control(sbit)
+                    gated(c["B"][k * w + idx], lin)
+                gated(c["A"][idx], frozenset(all_lin))
             else:
                 for d in self.live_deps(b):
-                    res |= self.unq(d, dst)
+                    res |= self._unq2(d, dst)
         out = frozenset(res)
         self._unq[key] = out
         return out
@@ -914,8 +951,8 @@ class Analyzer:
                     res.add(m)
         flin = frozenset(lin)
         for dbit in data:
-            for src in self.unq(dbit, dst):
-                if not self._covered(src, flin):
+            for src, as_control in self._unq2(dbit, dst):
+                if not self._covered(src, flin, as_control or s.kind == "memrd"):
                     res.add(src)
         for cbit in s.ctrl:
             res |= self.unq(cbit, dst)
@@ -1187,52 +1224,57 @@ class Analyzer:
         nl = self.nl
         if not self.chains:
             return
-        sinks: List[Tuple[str, str, FrozenSet[int], Optional[Domain]]] = []
+        # Each sink has two cones.  Everything that reaches it, controls
+        # included, decides whether the bits of one bus are used together: a
+        # pointer compared to make a "full" flag that only gates other logic
+        # is still a bus use.  Only the values combined into it count for
+        # reconvergence of unrelated signals, since a control meeting data is
+        # the normal shape of gated logic.
+        sinks: List[Tuple[str, str, FrozenSet[int], FrozenSet[int], Optional[Domain]]] = []
         for s in nl.seqs:
             dom = self.domain_of(s)
             for i in range(max(len(s.q), len(s.data))):
-                cone = self.pin_values(s, i)
-                if len(cone) < 2:
+                full = self.pin_cone(s, i)
+                if len(full) < 2:
                     continue
-                sinks.append((self.sink_name(s, i)[0], loc_of(s.cell.src), cone, dom))
+                sinks.append((self.sink_name(s, i)[0], loc_of(s.cell.src),
+                              self.pin_values(s, i), full, dom))
         for pname, (direction, bits) in nl.ports.items():
             if direction == "input":
                 continue
             for b in bits:
                 if not is_const(b):
                     sinks.append((f"output {pname}", loc_of(nl.net_src(pname)),
-                                  self.value_cone(b), None))
+                                  self.value_cone(b), self.cone(b), None))
 
-        bus_seen: Dict[tuple, dict] = {}
-        recon_seen: Dict[tuple, dict] = {}
-        for sink, sloc, cone, dom in sinks:
-            # an output port only adds what its own combinational logic combines
-            heads = self._tails_in(cone, dom, self.o.reconv_depth if dom else 0)
-            if len(heads) < 2:
-                continue
+        def by_pair(heads: FrozenSet[int]) -> Dict[tuple, Dict[str, List[Chain]]]:
             groups: Dict[tuple, Dict[str, List[Chain]]] = defaultdict(lambda: defaultdict(list))
             for h in heads:
                 ch = self.chains[h]
-                if ch.qualified:
-                    continue
-                owner = self._source_owner(ch.src)
-                groups[(ch.src_dom, ch.dst_dom)][owner].append(ch)
-            for (sd, dd), by_owner in groups.items():
-                independent: List[str] = []
+                if not ch.qualified:
+                    groups[(ch.src_dom, ch.dst_dom)][self._source_owner(ch.src)].append(ch)
+            return groups
+
+        bus_seen: Dict[tuple, dict] = {}
+        recon_seen: Dict[tuple, dict] = {}
+        for sink, sloc, cone, full, dom in sinks:
+            # an output port only adds what its own combinational logic combines
+            depth = self.o.reconv_depth if dom else 0
+            all_heads = self._tails_in(frozenset(x for x in full if x >= 0), dom, depth)
+            if len(all_heads) < 2:
+                continue
+            for (sd, dd), by_owner in by_pair(all_heads).items():
                 for owner, chs in by_owner.items():
-                    if len(chs) >= 2:
-                        gray = self.gray_evidence(chs[0].src)
-                        if gray:
-                            independent.append(owner)
-                            continue
-                        key = (owner, dname(dd))
-                        e = bus_seen.setdefault(key, {"bits": set(), "sink": sink, "loc": sloc,
-                                                      "sd": sd, "dd": dd, "n": 0})
-                        e["bits"].update(c.src for c in chs)
-                        e["n"] += 1
-                    independent.append(owner)
-                if len(independent) >= 2:
-                    key = (tuple(sorted(independent)), dname(dd))
+                    if len(chs) < 2 or self.gray_evidence(chs[0].src):
+                        continue
+                    e = bus_seen.setdefault((owner, dname(dd)),
+                                            {"bits": set(), "sink": sink, "loc": sloc,
+                                             "sd": sd, "dd": dd, "n": 0})
+                    e["bits"].update(c.src for c in chs)
+                    e["n"] += 1
+            for (sd, dd), by_owner in by_pair(self._tails_in(cone, dom, depth)).items():
+                if len(by_owner) >= 2:
+                    key = (tuple(sorted(by_owner)), dname(dd))
                     e = recon_seen.setdefault(key, {"bits": set(), "sink": sink, "loc": sloc,
                                                     "sd": sd, "dd": dd, "n": 0})
                     for chs in by_owner.values():

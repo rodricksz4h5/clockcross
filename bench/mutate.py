@@ -108,7 +108,9 @@ def find_mutants(data: dict, top: str, opts: Optional[Options] = None) -> List[M
 
         def bypass(d, tail=tail, head=head, cells=stage_cells):
             _replace_loads(_module(d, top), tail, head, cells)
-        out.append(Mutant("bypass", name, bypass, ("CDC-UNSYNC", "CDC-GLITCH", "CDC-BUS")))
+        # a first stage that is itself a qualified capture is safe to read
+        if not ch.qualified:
+            out.append(Mutant("bypass", name, bypass, ("CDC-UNSYNC", "CDC-GLITCH", "CDC-BUS")))
 
         if ch.src >= 0:
             def remove(d, tail=tail, src=ch.src, cells=stage_cells):
@@ -135,12 +137,8 @@ def find_mutants(data: dict, top: str, opts: Optional[Options] = None) -> List[M
                         "port_directions": {"A": "input", "B": "input", "Y": "output"},
                         "connections": {"A": [src], "B": [other], "Y": [nb]},
                     }
-                    cell = mod["cells"][head_cell]
-                    for port, bits in cell["connections"].items():
-                        if cell["port_directions"].get(port) == "input":
-                            for i, b in enumerate(bits):
-                                if b == src:
-                                    bits[i] = nb
+                    # every reader of the signal now sees the gated version
+                    _replace_loads(mod, src, nb, {"$mutant$and"})
                 out.append(Mutant("logic", name, logic, ("CDC-GLITCH", "CDC-UNSYNC")))
 
     # binary instead of Gray: only where the Gray property is what makes it safe

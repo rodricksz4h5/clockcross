@@ -51,6 +51,7 @@ _DEFINITION = re.compile(
     r"\b(?:module|macromodule|package|interface|program|primitive)\s+"
     r"(?:static\s+|automatic\s+)?([A-Za-z_][A-Za-z0-9_$]*)")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_RELAXABLE = re.compile(r"ERROR:.*\[-W([a-z0-9-]+)\]")
 
 
 def prune_sources(files: List[str], top: str) -> List[str]:
@@ -116,7 +117,8 @@ def _tail_script(top: str) -> List[str]:
 
 
 def _slang_script(src: Sources, workdir: str, plugin: bool,
-                  files: Optional[List[str]] = None) -> List[str]:
+                  files: Optional[List[str]] = None,
+                  relax: Tuple[str, ...] = ()) -> List[str]:
     lines = []
     for d in src.include_dirs:
         lines.append(f"-I {_q(d)}")
@@ -131,6 +133,8 @@ def _slang_script(src: Sources, workdir: str, plugin: bool,
     cmd = f"read_slang --threads 1 --top {src.top}"
     if src.allow_blackboxes:
         cmd += " --empty-blackboxes"
+    for name in relax:
+        cmd += f" -Wno-{name}"
     cmd += " -f files.f"
     script = (["plugin -i slang"] if plugin else []) + [cmd] + _tail_script(src.top)
     return script
@@ -192,17 +196,29 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
     slang_mode = "builtin"              # builtin -> plugin -> none
     if src.frontend in ("auto", "slang"):
         for fs in file_sets:
+            relax: List[str] = []
             while slang_mode != "none":
-                proc = _run(_slang_script(src, workdir, slang_mode == "plugin", fs),
+                proc = _run(_slang_script(src, workdir, slang_mode == "plugin", fs, tuple(relax)),
                             workdir, src.timeout)
                 if ok(proc):
-                    return out, []
+                    notes = []
+                    if relax:
+                        notes.append("the SystemVerilog reader reported errors that other tools "
+                                     "accept, and they were ignored: " + ", ".join(relax))
+                    return out, notes
                 err = _errors(proc)
                 if ("No such command" in err or "Can't load module" in err
                         or "Can't guess frontend" in err):
                     slang_mode = "plugin" if slang_mode == "builtin" else "none"
                     continue
                 slang_error = slang_error or err    # keep the pruned run's messages
+                # Older Verilog often trips strict checks that simulators let
+                # through (out-of-range selects in unused branches and so on).
+                # Those errors name a switch; turn each off once and retry.
+                named = [n for n in _RELAXABLE.findall(err) if n not in relax]
+                if named and len(relax) < 8:
+                    relax += sorted(set(named))
+                    continue
                 break
             if slang_mode == "none":
                 break
