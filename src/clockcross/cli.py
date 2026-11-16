@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import sys
 from typing import List, Optional
@@ -22,6 +23,21 @@ def _kv(items: List[str], what: str) -> dict:
         if not k:
             raise ConfigError(f"bad {what} '{it}'")
         out[k] = v if sep else ""
+    return out
+
+
+def _expand(files: List[str]) -> List[str]:
+    """Expand wildcards ourselves: cmd.exe and PowerShell pass them through,
+    and project files have no shell at all."""
+    out: List[str] = []
+    for f in files:
+        if any(ch in f for ch in "*?[") and not os.path.exists(f):
+            hits = sorted(glob.glob(f, recursive=True))
+            if not hits:
+                raise ConfigError(f"no files match {f}")
+            out += hits
+        else:
+            out.append(f)
     return out
 
 
@@ -83,7 +99,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             cfg_path = "clockcross.toml"
         cfg = load_config(cfg_path) if cfg_path else Config()
 
-        files = args.files or cfg.files
+        files = _expand(args.files or cfg.files)
         if not files:
             build_parser().print_usage(sys.stderr)
             print("clockcross: no input files", file=sys.stderr)

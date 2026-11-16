@@ -141,3 +141,17 @@ def test_unrelated_files_are_not_read(tmp_path):
     assert kept == ["pkg.sv", "mid.sv", "top.sv", "defs.svh"]
     # an unknown top keeps everything, so the reader can report it
     assert prune_sources(files, "nope") == files
+
+
+def test_wildcards_are_expanded_without_a_shell(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    pattern = os.path.join(DESIGNS, "cd?.sv")
+    assert main([pattern, "--top", "ok_sync2"]) == 0
+    capsys.readouterr()
+    (tmp_path / "clockcross.toml").write_text(
+        'top = "bad_unsync"\nfiles = ["%s"]\n'
+        % os.path.join(DESIGNS, "c*.sv").replace(os.sep, "/"))
+    assert main([]) == 1
+    capsys.readouterr()
+    assert main(["nothing_here_*.sv", "--top", "x"]) == 2
+    assert "no files match" in capsys.readouterr().err

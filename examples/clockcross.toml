@@ -1,0 +1,50 @@
+# Example project file.  Put it next to your sources as clockcross.toml and
+# run `clockcross` with no arguments.  Every key is optional.
+
+top   = "demo"
+files = ["demo.sv"]                # paths are relative to this file; wildcards work
+# include_dirs = ["include"]
+# frontend = "auto"                # auto | slang | verilog
+# sdc = "constraints.sdc"          # clocks, clock groups, input delays, case analysis
+fail_on = "error"                  # error | warning | info | never
+
+# [defines]
+# SYNTHESIS = ""
+
+# [parameters]
+# DEPTH = "16"
+
+[options]
+min_sync_stages     = 2            # flops required in a synchronizer
+reconvergence_depth = 1            # flops to look through for reconvergence
+qualifier_depth     = 2            # flops between a synchronizer and the control it qualifies
+
+# Clocks that do not start at a port: name = net
+# [clocks]
+# clk_pll = "u_pll.clk_out"
+
+# Groups of clocks that are synchronous to each other.
+# synchronous = [["clk_sys", "clk_sys_div2"]]
+
+# Which clock an input port is synchronous to (globs allowed).
+[inputs]
+start = "clk_a"
+step  = "clk_a"
+
+# Which clock an asynchronous reset is released synchronously to.
+[resets]
+rst_a_n = "clk_a"
+
+# Nets tied to a value, for example a test-mode select that picks a clock.
+# [constants]
+# test_mode = 0
+
+# Signals that do not change while the other domain is running.
+# static = ["cfg_regs.*"]
+
+# Accepted findings.  A reason is required; unused waivers are reported.
+# [[waive]]
+# rule   = "CDC-UNSYNC"
+# from   = "busy_a"
+# to     = "busy_b"
+# reason = "status bit, only read by software after a long settle time"
