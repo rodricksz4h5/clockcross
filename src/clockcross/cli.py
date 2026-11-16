@@ -68,8 +68,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="clock an input port is synchronous to; PORT may be a glob")
     p.add_argument("--reset", action="append", default=[], metavar="PORT=CLOCK",
                    help="clock a reset input is released synchronously to")
-    p.add_argument("--const", action="append", default=[], metavar="NET=0|1",
-                   help="tie a net to a value, e.g. a test-mode select")
+    p.add_argument("--reset-order", action="append", default=[], metavar="RST,RST,...",
+                   help="resets from the outermost in: when one asserts, those after it "
+                        "are asserted too (repeatable)")
+    p.add_argument("--reset-group", action="append", default=[], metavar="RST,RST,...",
+                   help="resets that always assert together (repeatable)")
+    p.add_argument("--const", action="append", default=[], metavar="NET=VALUE",
+                   help="tie a net to a value, e.g. a test-mode select (0x.. for a bus)")
     p.add_argument("--static", action="append", default=[], metavar="GLOB",
                    help="signals that never change while the design runs")
     p.add_argument("--min-stages", type=int, help="flops required in a synchronizer (default 2)")
@@ -120,11 +125,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         o.inputs.update(_kv(args.input, "--input"))
         o.resets.update(_kv(args.reset, "--reset"))
         for k, v in _kv(args.const, "--const").items():
-            if v not in ("0", "1"):
-                raise ConfigError(f"--const {k}: value must be 0 or 1")
-            o.constants[k] = int(v)
+            try:
+                o.constants[k] = int(v, 0)
+            except ValueError:
+                raise ConfigError(f"--const {k}: '{v}' is not a number")
         o.synchronous += [[c.strip() for c in g.split(",") if c.strip()] for g in args.sync]
         o.static += args.static
+        for flag, given, into in (("--reset-order", args.reset_order, o.reset_order),
+                                  ("--reset-group", args.reset_group, o.reset_groups)):
+            for g in given:
+                names = [c.strip() for c in g.split(",") if c.strip()]
+                if len(names) < 2:
+                    raise ConfigError(f"{flag} {g}: give two or more resets")
+                into.append(names)
         if args.min_stages:
             o.min_stages = args.min_stages
         fail_on = args.fail_on or cfg.fail_on

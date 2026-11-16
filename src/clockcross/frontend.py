@@ -54,6 +54,31 @@ _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _RELAXABLE = re.compile(r"ERROR:.*\[-W([a-z0-9-]+)\]")
 
 
+def resolve_link_stubs(files: List[str]) -> List[str]:
+    """Replace checked-out symbolic links by the files they point at.
+
+    On Windows, Git writes a symbolic link as a small text file holding the
+    link target.  Such a file is not source code and would stop the reader."""
+    out: List[str] = []
+    for f in files:
+        target = None
+        try:
+            if os.path.getsize(f) <= 260:
+                with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                    text = fh.read().strip()
+                if text and not any(c.isspace() for c in text):
+                    cand = os.path.normpath(os.path.join(os.path.dirname(f), text))
+                    if os.path.isfile(cand):
+                        target = cand
+        except OSError:
+            pass
+        f = target or f
+        if all(os.path.normcase(os.path.abspath(f)) != os.path.normcase(os.path.abspath(g))
+               for g in out):
+            out.append(f)
+    return out
+
+
 def prune_sources(files: List[str], top: str) -> List[str]:
     """Keep only the files the top module can reach.
 
@@ -186,8 +211,9 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
 
     if src.frontend not in ("auto", "slang", "verilog"):
         raise FrontendError(f"unknown frontend '{src.frontend}'")
-    needed = prune_sources(src.files, src.top)
-    file_sets = [needed] if len(needed) == len(src.files) else [needed, list(src.files)]
+    all_files = resolve_link_stubs(src.files)
+    needed = prune_sources(all_files, src.top)
+    file_sets = [needed] if len(needed) == len(all_files) else [needed, all_files]
 
     def ok(proc: subprocess.CompletedProcess) -> bool:
         return proc.returncode == 0 and os.path.isfile(out)

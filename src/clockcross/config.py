@@ -56,7 +56,7 @@ class Config:
 
 
 _TOP_KEYS = {"sdc", "top", "files", "include_dirs", "defines", "parameters", "frontend", "fail_on",
-             "options", "clocks", "synchronous", "inputs", "resets", "constants", "static",
+             "options", "clocks", "synchronous", "inputs", "resets", "reset_order", "reset_groups", "constants", "static",
              "waive"}
 _OPTION_KEYS = {"min_sync_stages", "reconvergence_depth", "qualifier_depth"}
 
@@ -105,6 +105,12 @@ def load_config(path: str) -> Config:
     o.resets = {str(k): str(v) for k, v in data.get("resets", {}).items()}
     o.constants = {str(k): int(v) for k, v in data.get("constants", {}).items()}
     o.static = [str(s) for s in data.get("static", [])]
+    for key in ("reset_order", "reset_groups"):
+        groups = data.get(key, [])
+        if not isinstance(groups, list) or any(not isinstance(g, list) or len(g) < 2
+                                               for g in groups):
+            raise ConfigError(f"{path}: {key} must be a list of lists of two or more resets")
+        setattr(o, key, [list(map(str, g)) for g in groups])
 
     for w in data.get("waive", []):
         extra = set(w) - {"rule", "from", "to", "reason"}

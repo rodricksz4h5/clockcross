@@ -10,6 +10,10 @@ applies one small, realistic fault at a time, and re-runs the analysis:
               the synchronizer
   binary      a Gray-coded register is loaded with its binary counter instead
   reset       a reset synchronizer is skipped
+  rstsplit    one register is moved onto a reset of its own, so its
+              neighbours in the same clock no longer share its reset
+  softrst     one register gets an extra reset combined into its own, as a
+              block-level soft reset would be
 
 A mutant counts as detected when the report gains an error that the original
 did not have.  Mutants that cannot change behaviour seen by any flop (for
@@ -28,6 +32,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from clockcross.analysis import Analyzer, Options, analyze
 from clockcross.netlist import Netlist, is_const
+from clockcross.rdc import ResetAnalysis
 
 
 @dataclass
@@ -195,6 +200,78 @@ def find_mutants(data: dict, top: str, opts: Optional[Options] = None) -> List[M
                 _replace_loads(_module(d, top), tail, raw, cells)
             out.append(Mutant("reset", a2.nl.bit_name(stages[-1]), reset,
                               ("RST-CROSS", "CDC-UNSYNC", "CDC-GLITCH")))
+    out += _reset_domain_mutants(a, top)
+    return out
+
+
+def _chained(a: Analyzer, s) -> bool:
+    """True if a bit of this register sits in a plain register-to-register
+    chain.  Such a chain filters metastability, so splitting its reset is
+    not a fault the checker is expected to report."""
+    for q in s.q:
+        if is_const(q):
+            continue
+        if len(a.build_chain(q)) >= a.o.min_stages:
+            return True
+    return False
+
+
+def _reset_domain_mutants(a: Analyzer, top: str) -> List[Mutant]:
+    nl = a.nl
+    ra = ResetAnalysis(a)
+    a._find_reset_synchronizers()
+    ra._build_successors()
+    out: List[Mutant] = []
+    for s in nl.seqs:
+        conns = s.cell.conns
+        pin = "ARST" if "ARST" in conns else "ALOAD" if "ALOAD" in conns else None
+        if s.kind != "ff" or pin is None or not a.domain_of(s):
+            continue
+        rs = ra.roots(s)
+        if not rs or any(q in a._resync for q in s.q if not is_const(q)):
+            continue
+        feeders = loads = False
+        for i, q in enumerate(s.q):
+            if is_const(q):
+                continue
+            for x in a.pin_cone(s, i):
+                o = nl.qbit.get(x)
+                if o and o[0] is not s and ra._same_clock(x, s) and ra.roots(o[0]) & rs                         and not _chained(a, s):
+                    feeders = True
+            for (u, j) in ra._succ.get(q, ()):
+                if u is not s and ra._same_clock(q, u) and ra.roots(u) & rs                         and not _chained(a, u):
+                    loads = True
+        name = a.sig(next(q for q in s.q if not is_const(q)))[0]
+        cname = s.cell.name
+
+        def split(d, cname=cname, pin=pin):
+            mod = _module(d, top)
+            nb = _max_bit(mod) + 1
+            mod["ports"]["mutant_rst"] = {"direction": "input", "bits": [nb]}
+            mod["netnames"]["mutant_rst"] = {"hide_name": 0, "bits": [nb], "attributes": {}}
+            c = mod["cells"][cname]["connections"]
+            c[pin] = [nb] * len(c[pin])
+
+        def soft(d, cname=cname, pin=pin):
+            mod = _module(d, top)
+            nb = _max_bit(mod) + 1
+            mod["ports"]["mutant_rst"] = {"direction": "input", "bits": [nb]}
+            mod["netnames"]["mutant_rst"] = {"hide_name": 0, "bits": [nb], "attributes": {}}
+            c = mod["cells"][cname]["connections"]
+            mod["cells"]["$mutant$rst"] = {
+                "hide_name": 1, "type": "$and",
+                "parameters": {"A_SIGNED": "0", "A_WIDTH": "1", "B_SIGNED": "0",
+                               "B_WIDTH": "1", "Y_WIDTH": "1"},
+                "attributes": {},
+                "port_directions": {"A": "input", "B": "input", "Y": "output"},
+                "connections": {"A": [c[pin][0]], "B": [nb], "Y": [nb + 1]},
+            }
+            c[pin] = [nb + 1] * len(c[pin])
+
+        if feeders or loads:
+            out.append(Mutant("rstsplit", name, split, ("RDC-CROSS",)))
+        if loads:
+            out.append(Mutant("softrst", name, soft, ("RDC-CROSS",)))
     return out
 
 

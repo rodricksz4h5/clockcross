@@ -143,6 +143,25 @@ def test_unrelated_files_are_not_read(tmp_path):
     assert prune_sources(files, "nope") == files
 
 
+def test_git_link_stub_is_replaced_by_its_target(tmp_path, monkeypatch, capsys):
+    # on Windows, Git checks a symbolic link out as a text file naming the target
+    from clockcross.frontend import resolve_link_stubs
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / "real.sv"
+    real.write_text(open(os.path.join(DESIGNS, "cdc.sv")).read())
+    stub = tmp_path / "alias.sv"
+    stub.write_text("real.sv")
+    assert resolve_link_stubs([str(stub)]) == [str(real)]
+    assert resolve_link_stubs([str(real), str(stub)]) == [str(real)]
+    assert main([str(stub), str(real), "--top", "ok_sync2"]) == 0
+
+
+def test_bus_constant_on_the_command_line(bad, capsys):
+    assert main([bad, "--const", "a_q=0x1"]) == 0
+    assert main([bad, "--const", "a_q=one"]) == 2
+    assert "is not a number" in capsys.readouterr().err
+
+
 def test_wildcards_are_expanded_without_a_shell(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     pattern = os.path.join(DESIGNS, "cd?.sv")

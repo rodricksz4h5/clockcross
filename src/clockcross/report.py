@@ -12,7 +12,7 @@ from .analysis import ERROR, INFO, RULES, WARNING, Finding, Result
 _LABEL = {ERROR: "error", WARNING: "warning", INFO: "note"}
 _COLOR = {ERROR: "\033[31m", WARNING: "\033[33m", INFO: "\033[36m"}
 _STATUS_COLOR = {"synchronized": "\033[32m", "gray": "\033[32m", "qualified": "\033[36m",
-                 "violation": "\033[31m"}
+                 "declared": "\033[32m", "violation": "\033[31m"}
 _RESET, _BOLD, _DIM = "\033[0m", "\033[1m", "\033[2m"
 
 
@@ -98,33 +98,47 @@ def text_report(res: Result, color: bool = False, fail_on: str = "error",
         out.append(line)
     out.append("")
 
-    out.append(paint(f"Crossings ({len(res.crossings)})", _BOLD))
-    if not res.crossings:
-        out.append("  none")
-    pairs = defaultdict(list)
-    for c in res.crossings:
-        pairs[(c.src_domain, c.dst_domain)].append(c)
-    full = all_crossings or len(res.crossings) <= 40
-    for (sd, dd) in sorted(pairs):
-        cs = pairs[(sd, dd)]
-        tally: Dict[str, int] = defaultdict(int)
-        for c in cs:
-            tally[c.status] += 1
-        summary = ", ".join(
-            paint(f"{tally[k]} {k}", _STATUS_COLOR[k] if k == "violation" else "")
-            for k in ("violation", "synchronized", "gray", "qualified") if tally[k])
-        out.append(f"  {sd} -> {dd}  ({summary})")
+    def crossing_table(title: str, crossings) -> None:
+        out.append(paint(f"{title} ({len(crossings)})", _BOLD))
+        if not crossings:
+            out.append("  none")
+        pairs = defaultdict(list)
+        for c in crossings:
+            pairs[(c.src_domain, c.dst_domain)].append(c)
+        full = all_crossings or len(crossings) <= 40
+        for (sd, dd) in sorted(pairs):
+            cs = pairs[(sd, dd)]
+            tally: Dict[str, int] = defaultdict(int)
+            for c in cs:
+                tally[c.status] += 1
+            summary = ", ".join(
+                paint(f"{tally[k]} {k}", _STATUS_COLOR[k] if k == "violation" else "")
+                for k in ("violation", "synchronized", "gray", "qualified", "declared")
+                if tally[k])
+            out.append(f"  {sd} -> {dd}  ({summary})")
+            if not full:
+                continue
+            sw = min(max(len(c.src) for c in cs), 40)
+            dw = min(max(len(_dst(c)) for c in cs), 40)
+            for c in sorted(cs, key=lambda c: (c.status != "violation", c.src, c.dst)):
+                status = paint(f"{c.status:<12}", _STATUS_COLOR.get(c.status, ""))
+                out.append(f"    {_clip(c.src, 40):<{sw}}  ->  {_clip(_dst(c), 40):<{dw}}  "
+                           f"{status}  {c.detail}".rstrip())
         if not full:
-            continue
-        sw = min(max(len(c.src) for c in cs), 40)
-        dw = min(max(len(_dst(c)) for c in cs), 40)
-        for c in sorted(cs, key=lambda c: (c.status != "violation", c.src, c.dst)):
-            status = paint(f"{c.status:<12}", _STATUS_COLOR.get(c.status, ""))
-            out.append(f"    {_clip(c.src, 40):<{sw}}  ->  {_clip(_dst(c), 40):<{dw}}  "
-                       f"{status}  {c.detail}".rstrip())
-    if not full:
-        out.append("  (--crossings lists every crossing)")
-    out.append("")
+            out.append("  (--crossings lists every crossing)")
+        out.append("")
+
+    crossing_table("Crossings", res.crossings)
+
+    if res.reset_domains:
+        out.append(paint(f"Reset domains ({len(res.reset_domains)})", _BOLD))
+        rw = max(len(n) for n in res.reset_domains)
+        for name in sorted(res.reset_domains):
+            d = res.reset_domains[name]
+            out.append(f"  {name:<{rw}}  {d['flops']} flop bits in {', '.join(d['clocks'])}")
+        out.append("")
+        if res.reset_crossings:
+            crossing_table("Reset crossings", res.reset_crossings)
 
     c = counts(res.findings)
     active = [f for f in res.findings if not f.waived]
@@ -179,6 +193,8 @@ def json_report(res: Result, fail_on: str = "error") -> str:
         "stats": res.stats,
         "domains": res.domains,
         "crossings": [c.to_dict() for c in res.crossings],
+        "reset_domains": res.reset_domains,
+        "reset_crossings": [c.to_dict() for c in res.reset_crossings],
         "hints": hints(res.findings),
         "findings": [f.to_dict() for f in res.findings],
         "notes": res.notes,
