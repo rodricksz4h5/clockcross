@@ -12,6 +12,8 @@ CLEAN = [
     ("cdc.sv", "ok_handshake"),
     ("cdc.sv", "ok_independent_bits"),
     ("cdc.sv", "ok_gray_bus"),
+    ("cdc.sv", "ok_port_synchronized_twice"),
+    ("cdc.sv", "ok_and_qualifier"),
     ("fifo.sv", "async_fifo"),
     ("fifo.sv", "async_fifo_regout"),
     ("reset_clock.sv", "ok_reset_sync"),
@@ -32,6 +34,7 @@ BROKEN = [
     ("cdc.sv", "bad_mem_write", ["CDC-UNSYNC"]),
     ("cdc.sv", "mixed_three_domains", ["CDC-UNSYNC"]),
     ("cdc.sv", "port_two_domains", ["CDC-PORT"]),
+    ("cdc.sv", "bad_and_without_qualifier", ["CDC-UNSYNC"]),
     ("fifo.sv", "async_fifo_binary_ptr", ["CDC-BUS"]),
     ("reset_clock.sv", "bad_reset_cross", ["RST-CROSS"]),
     ("reset_clock.sv", "bad_reset_glitch", ["RST-GLITCH"]),
@@ -137,8 +140,11 @@ def test_clock_mux_resolved_by_constant(check):
 
 
 def test_external_reset_is_a_note_only(check):
+    res = check("fifo.sv", "async_fifo")
+    assert "RST-UNSYNC" in rules(res, "info")
+    # a two-flop chain is safe however its reset is released
     res = check("cdc.sv", "ok_sync_reset")
-    assert rules(res, "info") == ["RST-UNSYNC"]
+    assert rules(res, "info") == []
 
 
 def test_declared_reset_domain(check):

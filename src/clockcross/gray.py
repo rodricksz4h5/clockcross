@@ -43,8 +43,12 @@ class GrayResult:
 class _Tables:
     """Truth-table evaluation of a combinational cone over ``k`` variables."""
 
-    def __init__(self, analyzer, var_bits: List[int]):
+    def __init__(self, analyzer, var_bits: List[int], support: Optional[Set[int]] = None):
         self.a = analyzer
+        # When given, the only bits the wanted outputs depend on.  Cells are
+        # evaluated a word at a time, so other bits get touched too; their
+        # value cannot matter and is taken as 0.
+        self.support = support
         self.nl = analyzer.nl
         self.k = len(var_bits)
         self.size = 1 << self.k
@@ -132,6 +136,9 @@ class _Tables:
         if cv is not None:
             self.memo[b] = self.ALL if cv else 0
             return self.memo[b]
+        if self.support is not None and b not in self.support:
+            self.memo[b] = 0
+            return 0
         drv = self.nl.driver.get(b)
         if not drv:
             raise _Unsupported(f"undriven bit {b}")
@@ -336,6 +343,63 @@ def _next_state(tt: _Tables, s: Seq, i: int) -> int:
     return nxt
 
 
+def _state_choices(analyzer, reg: Seq, state: List[int]) -> List[List[int]]:
+    """Sets of registers to track along with ``reg``, smallest first: the
+    register alone, then with the counters of about its width that feed it
+    (a Gray pointer and its binary twin), then with every register found."""
+    nl = analyzer.nl
+    n = len(reg.q)
+    own = set(reg.q)
+    direct: Set[int] = set()
+    for i in range(n):
+        direct |= analyzer.pin_cone(reg, i)
+    twins: Dict[str, List[int]] = {}
+    for b in state:
+        if b in own or b not in direct:
+            continue
+        s, i = nl.qbit[b]
+        if abs(len(s.q) - n) <= 1 and b in analyzer.pin_cone(s, i):
+            twins.setdefault(s.cell.name, []).append(b)
+    out = [list(reg.q)]
+    for bits in twins.values():
+        out.append(list(reg.q) + bits)
+    if len(twins) > 1:
+        out.append(list(reg.q) + [b for bits in twins.values() for b in bits])
+    if len(state) > len(out[-1]):
+        out.append(list(state))
+    return out
+
+
+def _cut_inputs(analyzer, state: List[int]) -> Optional[Tuple[List[int], Set[int]]]:
+    """Signals to treat as free inputs: the first points, walking back from
+    the state registers, whose logic no longer depends on that state.  Also
+    returns every bit visited on the way, the support of the next state."""
+    nl = analyzer.nl
+    sset = set(state)
+    cuts: Set[int] = set()
+    seen: Set[int] = set()
+    stack: List[Bit] = []
+    for b in state:
+        s, i = nl.qbit[b]
+        stack += list(analyzer.pins(s, i))
+    while stack:
+        b = stack.pop()
+        if is_const(b) or b in seen:
+            continue
+        seen.add(b)
+        if b < 0:
+            return None
+        if b in sset or analyzer.cval(b) is not None:
+            continue
+        if analyzer.is_source(b) or not (analyzer.cone(b) & sset):
+            cuts.add(b)
+            continue
+        if nl.async_mem_read(b) is not None:
+            return None
+        stack += analyzer.live_deps(b)
+    return sorted(cuts), seen | sset
+
+
 def prove_gray(analyzer, reg: Seq) -> GrayResult:
     nl = analyzer.nl
     n = len(reg.q)
@@ -347,11 +411,11 @@ def prove_gray(analyzer, reg: Seq) -> GrayResult:
     leaves: Set[int] = set(reg.q)
     for i in range(n):
         leaves |= analyzer.pin_cone(reg, i)
-    if any(b < 0 for b in leaves):
-        return GrayResult("unknown", "depends on a memory")
     state: List[int] = list(reg.q)
     freed_regs = 0
     for b in sorted(leaves - set(reg.q)):
+        if b < 0:
+            continue
         owner = nl.qbit.get(b)
         if owner and owner[0].kind == "ff" and analyzer.domain_of(owner[0]) == dom \
                 and analyzer.pin_cone(owner[0], owner[1]) <= leaves:
@@ -362,10 +426,36 @@ def prove_gray(analyzer, reg: Seq) -> GrayResult:
             freed_regs += 1                 # constrained in the design, free here
     inputs = sorted(leaves - set(state))
     k = len(state) + len(inputs)
-    if k > MAX_VARS:
-        return GrayResult("unknown", f"{k} variables is too many to enumerate")
+    if k <= MAX_VARS and not any(b < 0 for b in leaves):
+        return _walk(analyzer, reg, state, inputs, freed_regs)
+    # Too much logic to enumerate input by input.  Most of it usually decides
+    # only *when* the register moves and does not depend on the register
+    # itself; each such piece becomes one free input.  That allows more
+    # behaviour than the design has, so a proof still holds and a
+    # counter-example does not.
+    last = GrayResult("unknown", f"{k} variables is too many to enumerate")
+    for candidate in _state_choices(analyzer, reg, state):
+        found = _cut_inputs(analyzer, candidate)
+        if found is None:
+            last = GrayResult("unknown", "depends on a memory")
+            continue
+        cuts, support = found
+        if len(candidate) + len(cuts) > MAX_VARS:
+            continue
+        res = _walk(analyzer, reg, candidate, cuts, freed_regs + 1, support)
+        if res.verdict == "proven":
+            return res
+        if res.verdict == "refuted":
+            last = GrayResult("unknown", "not proven: " + res.text)
+    return last
+
+
+def _walk(analyzer, reg: Seq, state: List[int], inputs: List[int], freed_regs: int,
+          support: Optional[Set[int]] = None) -> GrayResult:
+    nl = analyzer.nl
+    n = len(reg.q)
     m = len(inputs)
-    tt = _Tables(analyzer, inputs + state)          # inputs are the low variables
+    tt = _Tables(analyzer, inputs + state, support)  # inputs are the low variables
 
     try:
         nxt = []

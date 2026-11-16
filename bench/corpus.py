@@ -42,6 +42,11 @@ PULP = ["common_cells/src/*.sv", "common_cells/src/deprecated/*.sv", "tech_cells
         "tech_cells_generic/src/deprecated/*.sv"]
 PULP_INC = ["common_cells/include"]
 OT = ["opentitan/hw/ip/prim/rtl/*.sv", "opentitan/hw/ip/prim_generic/rtl/*.sv"]
+# full IP blocks also need the bus, the top-level packages and generated IPs
+OT_IP = OT + ["opentitan/hw/ip/tlul/rtl/*.sv", "opentitan/hw/top_earlgrey/rtl/*.sv",
+              "opentitan/hw/top_earlgrey/rtl/autogen/*.sv",
+              "opentitan/hw/top_earlgrey/ip_autogen/*/rtl/*.sv",
+              "opentitan/hw/ip/*/rtl/*_pkg.sv", "opentitan/hw/vendor/lowrisc_ibex/rtl/*_pkg.sv"]
 OT_INC = ["opentitan/hw/ip/prim/rtl"]
 VE = ["verilog-ethernet/rtl/*.v", "verilog-ethernet/lib/axis/rtl/*.v"]
 
@@ -83,6 +88,47 @@ DESIGNS: List[dict] = [
          top="prim_sync_reqack_data", expect="clean"),
     dict(name="opentitan prim_reg_cdc", repo="opentitan", files=OT, inc=OT_INC,
          top="prim_reg_cdc", expect="clean"),
+    dict(name="pulp cdc_2phase_clearable", repo="common_cells", files=PULP, inc=PULP_INC,
+         top="cc_cdc_2phase_clearable", expect="clean"),
+    dict(name="pulp cdc_fifo_gray_clearable", repo="common_cells", files=PULP, inc=PULP_INC,
+         top="cc_cdc_fifo_gray_clearable", expect="clean"),
+    dict(name="pulp cdc_reset_ctrlr", repo="common_cells", files=PULP, inc=PULP_INC,
+         top="cc_cdc_reset_ctrlr", expect="clean"),
+    # reset-domain structures
+    dict(name="opentitan rstmgr_leaf_rst", repo="opentitan", files=OT_IP, inc=OT_INC,
+         top="rstmgr_leaf_rst", expect="clean", constants={"scanmode_i": 9}),
+    dict(name="opentitan rstmgr_cnsty_chk", repo="opentitan", files=OT_IP, inc=OT_INC,
+         top="rstmgr_cnsty_chk", expect="clean"),
+    dict(name="opentitan prim_subreg_shadow", repo="opentitan", files=OT, inc=OT_INC,
+         top="prim_subreg_shadow", expect="clean",
+         reset_groups=[["rst_ni", "rst_shadowed_ni"]]),
+    # the same block without saying its two resets are copies of one
+    dict(name="opentitan prim_subreg_shadow (resets undeclared)", repo="opentitan", files=OT,
+         inc=OT_INC, top="prim_subreg_shadow", expect=4, expect_rules=["RDC-CROSS"]),
+    # whole IP blocks, with the few declarations a user would write
+    dict(name="opentitan uart", repo="opentitan", files=OT_IP + ["opentitan/hw/ip/uart/rtl/*.sv"],
+         inc=OT_INC, top="uart", expect="clean", mutate=False),
+    dict(name="opentitan i2c", repo="opentitan", files=OT_IP + ["opentitan/hw/ip/i2c/rtl/*.sv"],
+         inc=OT_INC, top="i2c", expect="clean", mutate=False),
+    dict(name="opentitan sysrst_ctrl", repo="opentitan",
+         files=OT_IP + ["opentitan/hw/ip/sysrst_ctrl/rtl/*.sv"], inc=OT_INC, top="sysrst_ctrl",
+         expect="clean", mutate=False),
+    # two interrupt bits synchronized separately and merged into one enable
+    dict(name="opentitan aon_timer", repo="opentitan",
+         files=OT_IP + ["opentitan/hw/ip/aon_timer/rtl/*.sv"], inc=OT_INC, top="aon_timer",
+         expect=1, expect_rules=["CDC-BUS"], mutate=False),
+    # registers kept through a system reset are written from logic that is not
+    dict(name="opentitan rstmgr", repo="opentitan", files=OT_IP, inc=OT_INC, top="rstmgr",
+         expect=13, expect_rules=["RDC-CROSS"], mutate=False,
+         constants={"scanmode_i": 9}, synchronous=[["clk_i", "clk_por_i"]],
+         reset_order=[["rst_por_ni", "rst_ni"]]),
+    # chip select used as a reset, clocks from pins: the hardest block there is
+    dict(name="opentitan spi_device", repo="opentitan",
+         files=OT_IP + ["opentitan/hw/ip/spi_device/rtl/*.sv"], inc=OT_INC, top="spi_device",
+         expect=13, expect_rules=["CDC-GLITCH", "CDC-UNSYNC", "RDC-CROSS", "RST-CROSS"],
+         mutate=False, constants={"scanmode_i": 9}, static=["u_reg.u_*"],
+         quiet_resets=["cio_csb_i", "cio_tpm_csb_i", "u_rst_spi_out_sync.q_o",
+                       "u_tpm_rst_out_sync.q_o"]),
     dict(name="opencores ethmac", repo="ethmac", files=["ethmac/rtl/verilog/*.v"],
          inc=["ethmac/rtl/verilog"], top="ethmac", expect=20,
          static=["ethreg1.*"]),
@@ -121,7 +167,11 @@ def run_one(d: dict, do_mutate: bool) -> dict:
     with open(path, encoding="utf-8") as fh:
         data = json.load(fh)
     t1 = time.time()
-    opts = Options(static=list(d.get("static", [])))
+    opts = Options(static=list(d.get("static", [])), constants=dict(d.get("constants", {})),
+                   reset_groups=[list(g) for g in d.get("reset_groups", [])],
+                   reset_order=[list(g) for g in d.get("reset_order", [])],
+                   synchronous=[list(g) for g in d.get("synchronous", [])],
+                   quiet_resets=list(d.get("quiet_resets", [])))
     res = analyze(Netlist(data, d["top"]), opts)
     t2 = time.time()
     sev = {"error": 0, "warning": 0, "info": 0}
@@ -130,6 +180,10 @@ def run_one(d: dict, do_mutate: bool) -> dict:
     st: Dict[str, int] = {}
     for c in res.crossings:
         st[c.status] = st.get(c.status, 0) + 1
+    rst: Dict[str, int] = {}
+    for c in res.reset_crossings:
+        rst[c.status] = rst.get(c.status, 0) + 1
+    row.update(reset_domains=len(res.reset_domains), reset_crossings=rst)
     row.update(domains=len(res.domains), crossings=len(res.crossings), by_status=st,
                errors=sev["error"], warnings=sev["warning"],
                read_s=round(t1 - t0, 1), check_s=round(t2 - t1, 1),
@@ -138,7 +192,11 @@ def run_one(d: dict, do_mutate: bool) -> dict:
         row["status"] = "ok" if sev["error"] == 0 else "UNEXPECTED ERRORS"
     else:
         row["status"] = "ok" if sev["error"] >= d["expect"] else "LOST FINDINGS"
-    if do_mutate and d["expect"] == "clean" and sev["error"] == 0:
+        if d.get("expect_rules") and row["rules"] != sorted(d["expect_rules"]):
+            row["status"] = "WRONG FINDINGS"
+    row["cells"] = res.stats["cells"]
+    row["bits"] = res.stats["storage_bits"]
+    if do_mutate and d.get("mutate", True) and d["expect"] == "clean" and sev["error"] == 0:
         m = mutate.run(data, d["top"], opts)
         row["mutants"] = mutate.summarize(m)
         row["missed"] = [f"{r['kind']} {r['target']}" for r in m["mutants"] if not r["detected"]]
@@ -146,13 +204,16 @@ def run_one(d: dict, do_mutate: bool) -> dict:
 
 
 def markdown(rows: List[dict]) -> str:
-    out = ["| design | clock domains | crossings | errors | warnings | read | check |",
-           "|---|---|---|---|---|---|---|"]
+    out = ["| design | flop bits | clock domains | crossings | reset domains | errors | warnings "
+           "| read | check |",
+           "|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         if "errors" not in r:
-            out.append(f"| {r['name']} | {r['status']} | | | | | |")
+            out.append(f"| {r['name']} | {r['status']} | | | | | | | |")
             continue
-        out.append(f"| {r['name']} | {r['domains']} | {r['crossings']} | {r['errors']} | "
+        out.append(f"| {r['name']} | {r['bits']} | {r['domains']} | {r['crossings']} | "
+                   f"{r['reset_domains']} | "
+                   f"{r['errors']} | "
                    f"{r['warnings']} | {r['read_s']} s | {r['check_s']} s |")
     kinds: Dict[str, List[int]] = {}
     for r in rows:
@@ -186,6 +247,7 @@ def main(argv=None) -> int:
         line = f"{r['status']:<18} {r['name']:<40}"
         if "errors" in r:
             line += (f" domains={r['domains']} crossings={r['crossings']} {r['by_status']} "
+                     f"resets={r['reset_domains']} {r['reset_crossings'] or ''} "
                      f"errors={r['errors']} warnings={r['warnings']} "
                      f"({r['read_s']}+{r['check_s']} s) {' '.join(r['rules'])}")
         else:

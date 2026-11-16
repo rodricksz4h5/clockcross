@@ -73,6 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "are asserted too (repeatable)")
     p.add_argument("--reset-group", action="append", default=[], metavar="RST,RST,...",
                    help="resets that always assert together (repeatable)")
+    p.add_argument("--quiet-reset", action="append", default=[], metavar="RST",
+                   help="a reset that only asserts while the clock of its logic is stopped")
     p.add_argument("--const", action="append", default=[], metavar="NET=VALUE",
                    help="tie a net to a value, e.g. a test-mode select (0x.. for a bus)")
     p.add_argument("--static", action="append", default=[], metavar="GLOB",
@@ -131,6 +133,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise ConfigError(f"--const {k}: '{v}' is not a number")
         o.synchronous += [[c.strip() for c in g.split(",") if c.strip()] for g in args.sync]
         o.static += args.static
+        o.quiet_resets += args.quiet_reset
         for flag, given, into in (("--reset-order", args.reset_order, o.reset_order),
                                   ("--reset-group", args.reset_group, o.reset_groups)):
             for g in given:

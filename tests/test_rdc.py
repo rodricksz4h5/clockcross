@@ -109,6 +109,13 @@ def test_resets_declared_to_assert_together(check):
     assert rdc(res) == []
 
 
+def test_reset_that_asserts_with_the_clock_stopped(check):
+    res = check("rdc.sv", "bad_rdc_direct", quiet_resets=["rst_a_n"])
+    assert rdc(res) == []
+    res = check("rdc.sv", "bad_rdc_direct", quiet_resets=["rst_b_n"])
+    assert rdc(res) == [("RDC-CROSS", "a_q", "q")]
+
+
 def test_static_source_is_not_a_reset_crossing(check):
     res = check("rdc.sv", "bad_rdc_direct", static=["a_q"])
     assert rdc(res) == []

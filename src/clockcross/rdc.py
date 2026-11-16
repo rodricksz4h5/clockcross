@@ -29,6 +29,7 @@ class ResetAnalysis:
         self._seq_roots: Dict[int, FrozenSet[int]] = {}
         self._implies: Dict[int, Set[int]] = defaultdict(set)
         self._succ: Dict[int, List[Tuple[Seq, int]]] = {}
+        self._quiet: Set[int] = set()
 
     # ------------------------------------------------------------ reset roots
 
@@ -73,9 +74,18 @@ class ResetAnalysis:
         return self._seq_roots[key]
 
     def name(self, roots) -> str:
+        """Name a reset domain by its innermost resets.  A register that
+        generates a reset is itself reset by something further out; that
+        outer reset always comes with it and is left out of the name."""
         if not roots:
             return "<none>"
-        return "|".join(sorted({self.an.sig(r)[0] for r in roots}))
+        implied: Set[int] = set()
+        for r in roots:
+            owner = self.nl.qbit.get(r)
+            if owner is not None:
+                implied |= self.roots(owner[0]) - {r}
+        shown = [r for r in roots if r not in implied] or list(roots)
+        return "|".join(sorted({self.an.sig(r)[0] for r in shown}))
 
     def _resolve(self, key: str, group: List[str]) -> List[Set[int]]:
         an = self.an
@@ -100,6 +110,8 @@ class ResetAnalysis:
                 for later in resolved[i + 1:]:
                     for r in first:
                         self._implies[r] |= later
+        for found in self._resolve("quiet_resets", list(self.an.o.quiet_resets)):
+            self._quiet |= found
         for group in self.an.o.reset_groups:
             resolved = self._resolve("reset_groups", group)
             for i, first in enumerate(resolved):
@@ -187,8 +199,8 @@ class ResetAnalysis:
             d["clocks"] = sorted(d["clocks"])
 
         # Nothing can cross if every resettable flop is held by every reset.
-        active = [r for r in by_root
-                  if any(self.covered(r, rs) != "same" for rs in domains)]
+        active = [r for r in by_root if r not in self._quiet
+                  and any(self.covered(r, rs) != "same" for rs in domains)]
         if not active:
             return
         self._build_successors()
@@ -203,6 +215,7 @@ class ResetAnalysis:
             for s in by_root[r]:
                 sources.update(q for q in s.q if not is_const(q))
             origin: Dict[int, Tuple[int, Seq, int]] = {}
+            hazard_memo: Dict[Tuple[int, int], List[int]] = {}
             queue: deque = deque()
             for x in sorted(sources):
                 for (t, i) in succ.get(x, ()):
@@ -212,8 +225,14 @@ class ResetAnalysis:
                     how = self.covered(r, rt) if rt else ""
                     if how == "same":
                         continue
-                    hazards = [h for h in an.pin_cone(t, i) if h in sources]
-                    stages = 0 if how else self._synchronizer(t, i, hazards)
+                    if how:
+                        stages = 0
+                    else:
+                        hk = (id(t), i)
+                        if hk not in hazard_memo:
+                            hz = [h for h in an.pin_cone(t, i) if h in sources]
+                            hazard_memo[hk] = [self._synchronizer(t, i, hz)]
+                        stages = hazard_memo[hk][0]
                     if how == "order" or stages:
                         key = (an.sig(x)[0], an.sink_name(t, i)[0], how or "sync")
                         e = safe.setdefault(key, {"src": set(), "dst": set(), "roots": set(),

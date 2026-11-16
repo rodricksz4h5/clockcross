@@ -35,9 +35,18 @@ step  = "clk_a"
 [resets]
 rst_a_n = "clk_a"
 
-# Nets tied to a value, for example a test-mode select that picks a clock.
+# Resets from the outermost in: when one asserts, the ones after it are
+# asserted too, so paths into the inner logic are not reset crossings.
+# reset_order = [["por_n", "sys_rst_n", "uart_rst_n"]]
+
+# Resets that always assert together, such as two copies of one reset.
+# reset_groups = [["rst_n", "rst_shadowed_n"]]
+
+# Nets tied to a value, for example a test-mode select that picks a clock
+# or a scan reset.  A bus takes a number.
 # [constants]
 # test_mode = 0
+# scanmode  = 0x9
 
 # Signals that do not change while the other domain is running.
 # static = ["cfg_regs.*"]

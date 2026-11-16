@@ -250,3 +250,44 @@ module port_two_domains (input logic clk_a, clk_b, d, output logic qa, qb);
   always_ff @(posedge clk_a) qa <= d;
   always_ff @(posedge clk_b) qb <= d;
 endmodule
+
+// An asynchronous pin taken into two domains, each through its own synchronizer.
+module ok_port_synchronized_twice (input logic clk_a, clk_b, pin, output logic qa, qb);
+  logic a1, b1;
+  always_ff @(posedge clk_a) {qa, a1} <= {a1, pin};
+  always_ff @(posedge clk_b) {qb, b1} <= {b1, pin};
+endmodule
+
+// A control word held in the source domain and gated by a synchronized
+// request with an AND, as register-interface crossings do.
+module ok_and_qualifier (input logic clk_a, clk_b, rst_n, go, input logic [1:0] op,
+                         input logic [3:0] wd, output logic [3:0] q);
+  logic req_a, r1, r2, r3;
+  logic [1:0] op_a;
+  logic [3:0] wd_a;
+  always_ff @(posedge clk_a or negedge rst_n)
+    if (!rst_n) begin req_a <= 1'b0; op_a <= '0; wd_a <= '0; end
+    else if (go) begin req_a <= ~req_a; op_a <= op; wd_a <= wd; end
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) {r3, r2, r1} <= 3'b000; else {r3, r2, r1} <= {r2, r1, req_a};
+  wire pulse = r2 ^ r3;
+  wire [1:0] op_b = op_a & {2{pulse}};
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) q <= '0;
+    else if (op_b[0]) q <= wd_a;
+    else if (op_b[1]) q <= '0;
+endmodule
+
+// The same gate, but the other input is not a synchronized control.
+module bad_and_without_qualifier (input logic clk_a, clk_b, rst_n, go, en_b,
+                                  input logic [1:0] op, output logic [1:0] q);
+  logic [1:0] op_a;
+  logic en_q;
+  always_ff @(posedge clk_a or negedge rst_n)
+    if (!rst_n) op_a <= '0; else if (go) op_a <= op;
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) en_q <= 1'b0; else en_q <= en_b;
+  wire [1:0] op_b = op_a & {2{en_q}};
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) q <= '0; else if (op_b[0]) q <= op_b;
+endmodule

@@ -48,6 +48,9 @@ class Options:
     reset_order: List[List[str]] = field(default_factory=list)
     # Resets that always assert together, such as copies of one reset.
     reset_groups: List[List[str]] = field(default_factory=list)
+    # Resets that only assert while the clock of the logic they reset is
+    # stopped (an SPI chip select, a reset applied after gating the clock).
+    quiet_resets: List[str] = field(default_factory=list)
     # Filled from an SDC file.  When sdc_clocks is not empty, two of those
     # clocks are asynchronous only if the pair is listed in async_pairs.
     sdc_clocks: Set[str] = field(default_factory=set)
@@ -203,6 +206,9 @@ class Analyzer:
         self._gray_why: Dict[str, str] = {}
         self._sigcache: Dict[int, Tuple[str, int, int]] = {}
         self._resync: Optional[Set[int]] = None
+        self._pin_cone: Dict[tuple, FrozenSet[int]] = {}
+        self._chain_memo: Dict[int, List[int]] = {}
+        self._covered_memo: Dict[tuple, bool] = {}
         self.reset_domains: Dict[str, dict] = {}
         self.reset_crossings: List[Crossing] = []
 
@@ -648,10 +654,14 @@ class Analyzer:
         return out
 
     def pin_cone(self, s: Seq, i: int) -> FrozenSet[int]:
-        acc: Set[int] = set()
-        for b in self.pins(s, i):
-            acc |= self.cone(b) if b >= 0 else {b}
-        return frozenset(acc)
+        key = (id(s), i)
+        hit = self._pin_cone.get(key)
+        if hit is None:
+            acc: Set[int] = set()
+            for b in self.pins(s, i):
+                acc |= self.cone(b) if b >= 0 else {b}
+            hit = self._pin_cone[key] = frozenset(acc)
+        return hit
 
     def npaths(self, start: int, target: int) -> int:
         """Number of combinational paths from ``target`` to ``start`` (0, 1, 2+)."""
@@ -826,6 +836,12 @@ class Analyzer:
         return res
 
     def build_chain(self, head_q: int) -> List[int]:
+        hit = self._chain_memo.get(head_q)
+        if hit is None:
+            hit = self._chain_memo[head_q] = self._build_chain(head_q)
+        return list(hit)
+
+    def _build_chain(self, head_q: int) -> List[int]:
         stages = [head_q]
         cur = head_q
         while len(stages) < 8:
@@ -891,14 +907,24 @@ class Analyzer:
         destination does rather than being captured as data, needs a
         single-bit handshake-style control: a synchronized pointer says how
         much data is there, not that some other signal is holding still."""
-        sd = self.src_domain(src)
-        owner = self.sig(src)[0] if src >= 0 else None
-        for dom, name, single in lin:
-            if self.is_async(sd, dom) or name == owner:
-                continue
-            if single or not as_control:
-                return True
-        return False
+        if not lin:
+            return False
+        key = (src, lin, as_control)
+        hit = self._covered_memo.get(key)
+        if hit is None:
+            hit = False
+            sd = self.src_domain(src)
+            owner = self.sig(src)[0] if src >= 0 else None
+            for dom, name, single in lin:
+                if self.is_async(sd, dom) or name == owner:
+                    continue
+                if single or not as_control:
+                    hit = True
+                    break
+            self._covered_memo[key] = hit
+        return hit
+
+    _GATES = {"$and", "$or", "$logic_and", "$logic_or", "$_AND_", "$_OR_", "$_NAND_", "$_NOR_"}
 
     def unq(self, b: Bit, dst: Domain) -> FrozenSet[int]:
         """Asynchronous sources reaching ``b`` that no synchronized control gates."""
@@ -955,6 +981,18 @@ class Analyzer:
                     control(sbit)
                     gated(c["B"][k * w + idx], lin)
                 gated(c["A"][idx], frozenset(all_lin))
+            elif t in self._GATES and len(self.live_deps(b)) == 2:
+                # x & qualifier: the gate holds its output while the
+                # synchronized control on the other input is inactive, as a
+                # mux select would.  The result acts as a control.
+                x, y = self.live_deps(b)
+                lx, ly = self.lineage(x, dst, qd), self.lineage(y, dst, qd)
+                for s, c in self._unq2(x, dst):
+                    if not self._covered(s, ly, True):
+                        res.add((s, c))
+                for s, c in self._unq2(y, dst):
+                    if not self._covered(s, lx, True):
+                        res.add((s, c))
             else:
                 for d in self.live_deps(b):
                     res |= self._unq2(d, dst)
@@ -1553,6 +1591,27 @@ class Analyzer:
                     resync.update(stages)
         self._resync = resync
         self.reset_synchronizers = len({self.nl.qbit[q][0].cell.name for q in resync})
+        # Any other chain of flops that share one reset and one reset value
+        # is as safe when that reset is released: the first stage may go
+        # metastable, the later ones only ever see it a clock later.  A
+        # reset request passed through such a chain is the usual example.
+        from .gray import _reset_value
+        chained: Set[int] = set(resync)
+        for s in self.nl.seqs:
+            if s.kind != "ff" or not s.arst or not self.domain_of(s):
+                continue
+            for i, q in enumerate(s.q):
+                if is_const(q) or q in chained:
+                    continue
+                stages = self.build_chain(q)
+                if len(stages) < self.o.min_stages:
+                    continue
+                owners = [self.nl.qbit[x] for x in stages]
+                values = {_reset_value(o, k) for o, k in owners}
+                if len(values) == 1 and None not in values \
+                        and all(o.arst == s.arst for o, _ in owners):
+                    chained.update(stages)
+        self._reset_chained = chained
         return resync
 
     def _check_resets(self) -> None:
@@ -1569,7 +1628,9 @@ class Analyzer:
         unsync: Dict[tuple, dict] = {}
         tree_cache: Dict[int, Tuple[FrozenSet[int], bool]] = {}
         self._seq_by_id = {id(s): s for s in nl.seqs}
-        resync = self._find_reset_synchronizers()
+        self._find_reset_synchronizers()
+        resync = self._reset_chained
+        unate: Dict[int, bool] = {}
         for s in nl.seqs:
             dom = self.domain_of(s)
             if not dom or not s.arst:
@@ -1583,7 +1644,11 @@ class Analyzer:
                 if rb not in tree_cache:
                     tree_cache[rb] = self.trace_tree(rb)
                 leaves, logic = tree_cache[rb]
-                if logic and len(leaves) >= 2:
+                if logic and len(leaves) >= 2 and rb not in unate:
+                    # Resets combined with plain AND/OR logic cannot produce
+                    # a pulse that none of them asked for.
+                    unate[rb] = all(self.monotone([rb], l) for l in leaves)
+                if logic and len(leaves) >= 2 and not unate[rb]:
                     e = glitch.setdefault(rb, {"leaves": leaves, "n": 0, "seq": s, "dom": dom})
                     e["n"] += n
                 for l in leaves:
@@ -1640,6 +1705,15 @@ class Analyzer:
 
     # ================================================================= ports
 
+    def _port_synchronized(self, s: Seq, i: int, x: int) -> bool:
+        if s.kind != "ff" or i >= len(s.q) or is_const(s.q[i]):
+            return False
+        if len(self.build_chain(s.q[i])) < self.o.min_stages:
+            return False
+        pins = self.pins(s, i)
+        n = sum(self.npaths(p, x) for p in pins if p >= 0)
+        return n == 1 or self.monotone(pins, x)
+
     def _check_ports(self) -> None:
         nl = self.nl
         used: Dict[int, Set[Domain]] = defaultdict(set)
@@ -1660,6 +1734,21 @@ class Analyzer:
                     if x in nl.pi and x not in self._pi_dom and x not in clockish \
                             and x not in self._static_bits and x not in self._const_bits:
                         used[x].add(dom)
+        # An input that every domain takes in through a synchronizer is being
+        # treated as asynchronous, which is always right.  Only count the
+        # places that sample it directly.
+        mixed = {b for b, doms in used.items()
+                 if any(self.is_async(a, c) for a in doms for c in doms)}
+        if mixed:
+            used = defaultdict(set)
+            for s in nl.seqs:
+                dom = self.domain_of(s)
+                if not dom:
+                    continue
+                for i in range(max(len(s.q), len(s.data))):
+                    for x in self.pin_cone(s, i):
+                        if x in mixed and not self._port_synchronized(s, i, x):
+                            used[x].add(dom)
         merged: Dict[tuple, Set[int]] = defaultdict(set)
         for b, doms in used.items():
             doms_l = list(doms)
