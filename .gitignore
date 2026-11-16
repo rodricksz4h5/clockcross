@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.egg-info/
+scratch/
+build/
+dist/
+.pytest_cache/
+corpus/work/
+tests/.netlists/
