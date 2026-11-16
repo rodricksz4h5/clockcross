@@ -35,6 +35,7 @@ BROKEN = [
     ("cdc.sv", "mixed_three_domains", ["CDC-UNSYNC"]),
     ("cdc.sv", "port_two_domains", ["CDC-PORT"]),
     ("cdc.sv", "bad_and_without_qualifier", ["CDC-UNSYNC"]),
+    ("cdc.sv", "bad_and_late_qualifier", ["CDC-UNSYNC"]),
     ("fifo.sv", "async_fifo_binary_ptr", ["CDC-BUS"]),
     ("reset_clock.sv", "bad_reset_cross", ["RST-CROSS"]),
     ("reset_clock.sv", "bad_reset_glitch", ["RST-GLITCH"]),

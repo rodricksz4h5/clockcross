@@ -125,8 +125,9 @@ DESIGNS: List[dict] = [
     # chip select used as a reset, clocks from pins: the hardest block there is
     dict(name="opentitan spi_device", repo="opentitan",
          files=OT_IP + ["opentitan/hw/ip/spi_device/rtl/*.sv"], inc=OT_INC, top="spi_device",
-         expect=13, expect_rules=["CDC-GLITCH", "CDC-UNSYNC", "RDC-CROSS", "RST-CROSS"],
-         mutate=False, constants={"scanmode_i": 9}, static=["u_reg.u_*"],
+         expect=12, expect_rules=["CDC-GLITCH", "CDC-UNSYNC", "RDC-CROSS", "RST-CROSS"],
+         mutate=False, constants={"scanmode_i": 9},
+         static=["u_reg.u_*", "u_spi_tpm.sys_clk_tpm_cfg"],
          quiet_resets=["cio_csb_i", "cio_tpm_csb_i", "u_rst_spi_out_sync.q_o",
                        "u_tpm_rst_out_sync.q_o"]),
     dict(name="opencores ethmac", repo="ethmac", files=["ethmac/rtl/verilog/*.v"],

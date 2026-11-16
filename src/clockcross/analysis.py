@@ -886,6 +886,32 @@ class Analyzer:
         self._lineage[key] = out
         return out
 
+    def _direct_lineage(self, b: Bit, dst: Domain) -> FrozenSet:
+        """As ``lineage`` with no depth, counting only flops that do nothing
+        but pass a synchronizer's value on: logic on the outputs of a
+        synchronizer, not state that happens to follow one."""
+        res: Set = set()
+        seen: Set[int] = set()
+        stack = [b]
+        while stack:
+            x = stack.pop()
+            if is_const(x) or x < 0 or x in seen:
+                continue
+            seen.add(x)
+            if x in self.nl.qbit:
+                st = self._stage_of.get(x)
+                if st is None:
+                    continue
+                chain, k = st
+                s, i = self.nl.qbit[x]
+                pins = {p for p in self.pins(s, i) if not is_const(p)}
+                if k >= self.o.min_stages - 1 and pins == {chain.stages[k - 1]}                         and not self.is_async(self.domain_of(s), dst)                         and not self._reset_only(chain.src):
+                    name, _, width = self.sig(chain.src) if chain.src >= 0 else ("", 0, 0)
+                    res.add((chain.src_dom, name, width == 1))
+            elif not self.is_source(x):
+                stack += self._data_deps(x)
+        return frozenset(res)
+
     def _reset_only(self, b: int) -> bool:
         """True for a flop that loads a constant and so only moves on reset.
 
@@ -982,17 +1008,17 @@ class Analyzer:
                     gated(c["B"][k * w + idx], lin)
                 gated(c["A"][idx], frozenset(all_lin))
             elif t in self._GATES and len(self.live_deps(b)) == 2:
-                # x & qualifier: the gate holds its output while the
+                # reg & qualifier: the gate holds its output while the
                 # synchronized control on the other input is inactive, as a
-                # mux select would.  The result acts as a control.
+                # mux select would.  Only for a register masked directly by
+                # logic on a synchronizer output; any later, and the control
+                # says nothing about this particular signal.
                 x, y = self.live_deps(b)
-                lx, ly = self.lineage(x, dst, qd), self.lineage(y, dst, qd)
-                for s, c in self._unq2(x, dst):
-                    if not self._covered(s, ly, True):
-                        res.add((s, c))
-                for s, c in self._unq2(y, dst):
-                    if not self._covered(s, lx, True):
-                        res.add((s, c))
+                for p, q in ((x, y), (y, x)):
+                    lin = self._direct_lineage(q, dst) if not is_const(p) and self.is_source(p)                         else EMPTY
+                    for s, c in self._unq2(p, dst):
+                        if not self._covered(s, lin, True):
+                            res.add((s, c))
             else:
                 for d in self.live_deps(b):
                     res |= self._unq2(d, dst)

@@ -140,3 +140,37 @@ module notgray_bad_wrap (input logic clk_a, rst_a_n, clk_b, step, output logic h
   bitsync u_sync (.clk(clk_b), .d(gray_a), .q(gray_b));
   always_ff @(posedge clk_b) hit <= (gray_b == 3'b110);
 endmodule
+
+// A Gray pointer whose step condition is too wide to enumerate.  The condition
+// does not depend on the pointer, so it is one free input to the proof.
+module gray_wide_enable (input logic clk_a, rst_a_n, clk_b, input logic [29:0] req,
+                         output logic hit);
+  logic [3:0] bin_a, bin_next, gray_a, gray_b;
+  logic [29:0] req_q;
+  wire step = ^(req_q & {req_q[0], req_q[29:1]});
+  assign bin_next = bin_a + 4'd1;
+  always_ff @(posedge clk_a or negedge rst_a_n)
+    if (!rst_a_n) begin bin_a <= '0; gray_a <= '0; req_q <= '0; end
+    else begin
+      req_q <= req;
+      if (step) begin bin_a <= bin_next; gray_a <= bin_next ^ (bin_next >> 1); end
+    end
+  bitsync #(.W(4)) u_sync (.clk(clk_b), .d(gray_a), .q(gray_b));
+  always_ff @(posedge clk_b) hit <= (gray_b == 4'b0110);
+endmodule
+
+// The same step condition on a pointer that is not Gray coded.
+module notgray_wide_enable (input logic clk_a, rst_a_n, clk_b, input logic [29:0] req,
+                            output logic hit);
+  logic [3:0] bin_a, ptr_a, ptr_b;
+  logic [29:0] req_q;
+  wire step = ^(req_q & {req_q[0], req_q[29:1]});
+  always_ff @(posedge clk_a or negedge rst_a_n)
+    if (!rst_a_n) begin bin_a <= '0; ptr_a <= '0; req_q <= '0; end
+    else begin
+      req_q <= req;
+      if (step) begin bin_a <= bin_a + 4'd1; ptr_a <= bin_a + 4'd1; end
+    end
+  bitsync #(.W(4)) u_sync (.clk(clk_b), .d(ptr_a), .q(ptr_b));
+  always_ff @(posedge clk_b) hit <= (ptr_b == 4'b0110);
+endmodule

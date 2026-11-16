@@ -27,6 +27,15 @@ def test_multi_bit_change_is_refuted_with_an_example(check, top):
     assert REFUTED[top] in f.message, f.message
 
 
+def test_step_logic_too_wide_to_enumerate(check):
+    res = check("gray.sv", "gray_wide_enable")
+    assert rules(res) == [], [f.message for f in res.findings]
+    (c,) = res.crossings
+    assert c.status == "gray" and "proven over 16" in c.detail
+    res = check("gray.sv", "notgray_wide_enable")
+    assert rules(res) == ["CDC-BUS"]
+
+
 def test_reachable_values_are_counted(check):
     res = check("gray.sv", "gray_reflected_mod6")
     assert "proven over 6 reachable values" in res.crossings[0].detail

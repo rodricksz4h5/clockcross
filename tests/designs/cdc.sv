@@ -291,3 +291,25 @@ module bad_and_without_qualifier (input logic clk_a, clk_b, rst_n, go, en_b,
   always_ff @(posedge clk_b or negedge rst_n)
     if (!rst_n) q <= '0; else if (op_b[0]) q <= op_b;
 endmodule
+
+// A raw signal gated by state that merely descends from a synchronizer: the
+// state says nothing about when 'busy_a' is stable.
+module bad_and_late_qualifier (input logic clk_a, clk_b, rst_n, go, d,
+                               output logic q);
+  logic start_a, busy_a, s1, s2, run_b;
+  logic [1:0] cnt_b;
+  always_ff @(posedge clk_a or negedge rst_n)
+    if (!rst_n) begin start_a <= 1'b0; busy_a <= 1'b0; end
+    else begin start_a <= go; busy_a <= d; end
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) {s2, s1} <= 2'b00; else {s2, s1} <= {s1, start_a};
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) begin run_b <= 1'b0; cnt_b <= '0; end
+    else begin
+      cnt_b <= cnt_b + 2'd1;
+      if (s2) run_b <= 1'b1; else if (cnt_b == 2'd3) run_b <= 1'b0;
+    end
+  wire take = busy_a & run_b;
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) q <= 1'b0; else q <= take;
+endmodule
