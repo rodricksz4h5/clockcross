@@ -16,7 +16,7 @@ clockcross rtl/*.sv --top my_chip
 ```
 
 It runs on Linux, macOS and Windows, needs no GPU, and checks the designs
-listed below in a few seconds each on a laptop.
+listed below in a few seconds each on a laptop (half a minute for the largest).
 
 ## What a report looks like
 
@@ -194,31 +194,60 @@ Two questions matter for a checker: does it stay quiet on correct designs, and
 does it speak up on broken ones. `bench/corpus.py` answers both on published
 designs, at fixed commits.
 
-**Correct designs.** 18 clock-crossing blocks from five projects report no
-errors with no configuration at all:
+**Correct designs.** 22 clock- and reset-crossing blocks from five projects
+report no errors with no configuration at all:
 
 | project | blocks |
 |---|---|
-| [OpenTitan](https://github.com/lowRISC/opentitan) | `prim_fifo_async` (depth 4 and 16), `prim_fifo_async_simple`, `prim_pulse_sync`, `prim_sync_reqack`, `prim_sync_reqack_data`, `prim_reg_cdc` |
-| [PULP common_cells](https://github.com/pulp-platform/common_cells) | `cdc_fifo_gray`, `cdc_fifo_2phase`, `cdc_2phase`, `cdc_4phase` |
+| [OpenTitan](https://github.com/lowRISC/opentitan) | `prim_fifo_async` (depth 4 and 16), `prim_fifo_async_simple`, `prim_pulse_sync`, `prim_sync_reqack`, `prim_sync_reqack_data`, `prim_reg_cdc`, `rstmgr_cnsty_chk` |
+| [PULP common_cells](https://github.com/pulp-platform/common_cells) | `cdc_fifo_gray`, `cdc_fifo_2phase`, `cdc_2phase`, `cdc_4phase`, `cdc_2phase_clearable`, `cdc_fifo_gray_clearable`, `cdc_reset_ctrlr` |
 | [verilog-axis](https://github.com/alexforencich/verilog-axis), [verilog-ethernet](https://github.com/alexforencich/verilog-ethernet) | `axis_async_fifo`, `axis_async_fifo_adapter`, `eth_mac_1g_fifo` |
 | [ZipCPU wb2axip](https://github.com/ZipCPU/wb2axip) | `afifo`, `axixclk`, `apbxclk`, `wbxclk` |
 
-**Broken designs.** Each of those blocks is then broken in one place at a
-time, in five ways, and re-checked:
+Two more are clean once one fact is declared: `rstmgr_leaf_rst` with its scan
+mode tied off, and `prim_subreg_shadow` with its two resets declared as one
+group (undeclared, it reports 4 `RDC-CROSS`).
+
+**Broken designs.** Each clean block is then broken in one place at a time,
+in seven ways, and re-checked:
 
 | seeded fault | caught |
 |---|---|
-| synchronizer output taken from its first flop | 237 / 237 |
-| synchronizer removed | 237 / 237 |
-| logic added in front of a synchronizer | 236 / 236 |
-| Gray pointer replaced by its binary counter | 26 / 26 |
-| reset synchronizer removed | 1 / 2 |
+| synchronizer output taken from its first flop | 263 / 263 |
+| synchronizer removed | 262 / 263 |
+| logic added in front of a synchronizer | 262 / 262 |
+| Gray pointer replaced by its binary counter | 28 / 28 |
+| register moved to a reset of its own | 336 / 336 |
+| extra asynchronous reset added to a register | 260 / 260 |
+| reset synchronizer removed | 1 / 3 |
 
-The one miss is a raw signal that lands on the data side of logic already
-gated by a real handshake; structurally it is the same as a correct qualified
+The missed synchronizer is a raw signal that lands on logic already gated by
+a real handshake; structurally it is the same as a correct qualified
 crossing, which is why those are reported as notes to review and not as
-passes.
+passes. Of the two missed reset synchronizers, one is of that same kind; the
+other, in `rstmgr_leaf_rst`, has not been looked into. The two reset-domain
+rows do not seed registers that sit in a plain chain of flops, because such a
+chain is what the tool accepts as a synchronizer.
+
+**Whole IP blocks.** Six OpenTitan IPs, flattened, with the declarations a
+user would write (they are in `bench/corpus.py`):
+
+| IP | flop bits | declared | errors |
+|---|---|---|---|
+| `uart` | 1,090 | nothing | 0 |
+| `i2c` | 1,120 | nothing | 0 |
+| `sysrst_ctrl` | 2,268 | nothing | 0 |
+| `aon_timer` | 836 | nothing | 1 `CDC-BUS` |
+| `rstmgr` | 1,534 | scan mode off, two related clocks, one reset order | 13 `RDC-CROSS` |
+| `spi_device` | 3,275 | scan mode off, config registers static, four quiet resets | 12 |
+
+The 13 in `rstmgr` are all paths from logic under the system reset into
+registers that survive it (reset, alert and CPU crash information). Eight
+start at `u_reg_if.outstanding_q`, a flop that OpenTitan's own waiver file
+for a commercial RDC tool also names. The 12 left in `spi_device`, a block
+clocked from pins and reset by its chip select, and the one in `aon_timer`
+have not been triaged against OpenTitan's waivers; treat them as open, not as
+bugs found.
 
 **An older design.** The OpenCores Ethernet MAC (`ethmac`, 2001) predates
 today's practice. With its configuration registers declared static, the tool
