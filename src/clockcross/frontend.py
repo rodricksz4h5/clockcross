@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 
 class FrontendError(Exception):
@@ -45,6 +46,54 @@ def yosys_command() -> List[str]:
     return [sys.executable, "-c", "import yowasp_yosys; yowasp_yosys._run_yosys_argv()"]
 
 
+_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+_DEFINITION = re.compile(
+    r"\b(?:module|macromodule|package|interface|program|primitive)\s+"
+    r"(?:static\s+|automatic\s+)?([A-Za-z_][A-Za-z0-9_$]*)")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def prune_sources(files: List[str], top: str) -> List[str]:
+    """Keep only the files the top module can reach.
+
+    People point the tool at a whole source directory.  Unrelated files in it
+    may not even compile on their own (vendor primitives, other targets), and
+    one such file would stop the run.  A file is kept if it defines a module,
+    package or interface whose name appears anywhere in a file already kept;
+    that over-approximates the real hierarchy, so nothing needed is dropped
+    unless a name is built by a macro, in which case the caller retries with
+    every file.  Files that define nothing (macros, typedefs) are always kept.
+    """
+    if len(files) < 2:
+        return list(files)
+    defines: Dict[str, Set[str]] = {}
+    idents: Dict[str, Set[str]] = {}
+    owner: Dict[str, List[str]] = {}
+    for f in files:
+        try:
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                text = _COMMENT.sub(" ", fh.read())
+        except OSError:
+            return list(files)
+        defines[f] = set(_DEFINITION.findall(text))
+        idents[f] = set(_IDENT.findall(text))
+        for name in defines[f]:
+            owner.setdefault(name, []).append(f)
+    if top not in owner:
+        return list(files)
+    keep: Set[str] = {f for f in files if not defines[f]}
+    work = list(owner[top]) + list(keep)
+    keep.update(owner[top])
+    while work:
+        f = work.pop()
+        for name in idents[f]:
+            for g in owner.get(name, ()):
+                if g not in keep:
+                    keep.add(g)
+                    work.append(g)
+    return [f for f in files if f in keep]
+
+
 def _fwd(path: str) -> str:
     return os.path.abspath(path).replace("\\", "/")
 
@@ -66,7 +115,8 @@ def _tail_script(top: str) -> List[str]:
     ]
 
 
-def _slang_script(src: Sources, workdir: str, plugin: bool) -> List[str]:
+def _slang_script(src: Sources, workdir: str, plugin: bool,
+                  files: Optional[List[str]] = None) -> List[str]:
     lines = []
     for d in src.include_dirs:
         lines.append(f"-I {_q(d)}")
@@ -74,7 +124,7 @@ def _slang_script(src: Sources, workdir: str, plugin: bool) -> List[str]:
         lines.append(f"-D {k}={v}" if v not in ("", None) else f"-D {k}")
     for k, v in src.parameters.items():
         lines.append(f"-G {k}={v}")
-    for f in src.files:
+    for f in (files if files is not None else src.files):
         lines.append(_q(f))
     with open(os.path.join(workdir, "files.f"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -86,13 +136,14 @@ def _slang_script(src: Sources, workdir: str, plugin: bool) -> List[str]:
     return script
 
 
-def _verilog_script(src: Sources) -> List[str]:
-    opts = "-sv"
+def _verilog_script(src: Sources, files: Optional[List[str]] = None) -> List[str]:
+    # -defer: elaborate a module only when the hierarchy instantiates it
+    opts = "-sv -defer"
     for k, v in src.defines.items():
         opts += f" -D{k}={v}" if v not in ("", None) else f" -D{k}"
     for d in src.include_dirs:
         opts += f" -I{_q(d)}"
-    script = [f"read_verilog {opts} {_q(f)}" for f in src.files]
+    script = [f"read_verilog {opts} {_q(f)}" for f in (files if files is not None else src.files)]
     for k, v in src.parameters.items():
         script.append(f"chparam -set {k} {v} {src.top}")
     return script + _tail_script(src.top)
@@ -129,40 +180,51 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
     os.makedirs(workdir, exist_ok=True)
     out = os.path.join(workdir, "out.json")
 
-    attempts = []
-    if src.frontend in ("auto", "slang"):
-        attempts.append(("slang", lambda: _slang_script(src, workdir, plugin=False)))
-        attempts.append(("slang", lambda: _slang_script(src, workdir, plugin=True)))
-    if src.frontend in ("auto", "verilog"):
-        attempts.append(("verilog", lambda: _verilog_script(src)))
-    if not attempts:
+    if src.frontend not in ("auto", "slang", "verilog"):
         raise FrontendError(f"unknown frontend '{src.frontend}'")
+    needed = prune_sources(src.files, src.top)
+    file_sets = [needed] if len(needed) == len(src.files) else [needed, list(src.files)]
 
-    errors: List[Tuple[str, str]] = []
-    slang_failed = False
-    for name, make in attempts:
-        if name == "slang" and slang_failed:
-            continue
-        proc = _run(make(), workdir, src.timeout)
-        if proc.returncode == 0 and os.path.isfile(out):
+    def ok(proc: subprocess.CompletedProcess) -> bool:
+        return proc.returncode == 0 and os.path.isfile(out)
+
+    slang_error = ""
+    slang_mode = "builtin"              # builtin -> plugin -> none
+    if src.frontend in ("auto", "slang"):
+        for fs in file_sets:
+            while slang_mode != "none":
+                proc = _run(_slang_script(src, workdir, slang_mode == "plugin", fs),
+                            workdir, src.timeout)
+                if ok(proc):
+                    return out, []
+                err = _errors(proc)
+                if ("No such command" in err or "Can't load module" in err
+                        or "Can't guess frontend" in err):
+                    slang_mode = "plugin" if slang_mode == "builtin" else "none"
+                    continue
+                slang_error = slang_error or err    # keep the pruned run's messages
+                break
+            if slang_mode == "none":
+                break
+        if slang_mode == "none" and src.frontend == "slang":
+            raise FrontendError("this Yosys has no slang plugin; install yowasp-yosys or "
+                                "yosys-slang, or use --frontend verilog")
+
+    verilog_error = ""
+    if src.frontend in ("auto", "verilog"):
+        proc = _run(_verilog_script(src, needed), workdir, src.timeout)
+        if ok(proc):
             notes = []
-            if name == "verilog" and slang_failed:
+            if slang_error:
                 notes.append("the SystemVerilog reader (slang) rejected the sources, so the "
                              "built-in Verilog reader was used; run with --frontend slang "
                              "to see its messages")
             return out, notes
-        err = _errors(proc)
-        missing = ("No such command" in err or "Can't load module" in err
-                   or "Can't guess frontend" in err)
-        if name == "slang" and missing:
-            continue                      # no slang plugin here: try the next option
-        if name == "slang":
-            slang_failed = True
-        errors.append((name, err))
+        verilog_error = _errors(proc)
+
     # When the SystemVerilog reader ran, its messages are the useful ones; the
     # Verilog reader mostly fails on syntax it does not support.
-    shown = [e for e in errors if e[0] == "slang"] or errors
-    text = "\n".join(err for _, err in shown)
+    text = slang_error or verilog_error
     if "unknown module" in text:
         text += ("\nhint: add the source file that defines the missing module, or an empty "
                  "module with the same ports to treat it as a black box")
