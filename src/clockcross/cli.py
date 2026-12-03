@@ -2,18 +2,18 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import os
 import sys
 from typing import List, Optional
 
 from . import __version__
 from .analysis import RULES, analyze
+from .api import apply_sdc, expand_files, read_design
 from .config import Config, ConfigError, apply_waivers, load_config
-from .frontend import FrontendError, Sources, synthesize
-from .netlist import NetlistError, load
+from .frontend import FrontendError
+from .netlist import NetlistError
 from .report import failed, json_report, sarif_report, text_report
-from .sdc import SdcError, load_sdc
+from .sdc import SdcError
 
 
 def _kv(items: List[str], what: str) -> dict:
@@ -23,21 +23,6 @@ def _kv(items: List[str], what: str) -> dict:
         if not k:
             raise ConfigError(f"bad {what} '{it}'")
         out[k] = v if sep else ""
-    return out
-
-
-def _expand(files: List[str]) -> List[str]:
-    """Expand wildcards ourselves: cmd.exe and PowerShell pass them through,
-    and project files have no shell at all."""
-    out: List[str] = []
-    for f in files:
-        if any(ch in f for ch in "*?[") and not os.path.exists(f):
-            hits = sorted(glob.glob(f, recursive=True))
-            if not hits:
-                raise ConfigError(f"no files match {f}")
-            out += hits
-        else:
-            out.append(f)
     return out
 
 
@@ -106,23 +91,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             cfg_path = "clockcross.toml"
         cfg = load_config(cfg_path) if cfg_path else Config()
 
-        files = _expand(args.files or cfg.files)
+        files = expand_files(args.files or cfg.files)
         if not files:
             build_parser().print_usage(sys.stderr)
             print("clockcross: no input files", file=sys.stderr)
             return 2
         top = args.top or cfg.top
         o = cfg.options
-        sdc_notes: List[str] = []
-        for path in ([cfg.sdc] if cfg.sdc else []) + args.sdc:
-            sdc = load_sdc(path)
-            o.clocks.update(sdc.clocks)
-            o.sdc_clocks |= set(sdc.clocks)
-            o.async_pairs |= sdc.async_pairs
-            o.exclusive_pairs |= sdc.exclusive_pairs
-            o.inputs.update(sdc.inputs)
-            o.constants.update(sdc.constants)
-            sdc_notes += sdc.notes
+        sdc_notes = apply_sdc(o, ([cfg.sdc] if cfg.sdc else []) + args.sdc)
         o.clocks.update(_kv(args.clock, "--clock"))
         o.inputs.update(_kv(args.input, "--input"))
         o.resets.update(_kv(args.reset, "--reset"))
@@ -145,23 +121,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             o.min_stages = args.min_stages
         fail_on = args.fail_on or cfg.fail_on
 
-        front_notes: List[str] = []
-        if len(files) == 1 and files[0].lower().endswith(".json"):
-            netlist_path = files[0]
-        else:
-            if not top:
-                print("clockcross: --top is required when reading source files", file=sys.stderr)
-                return 2
-            defines = dict(cfg.defines)
-            defines.update(_kv(args.define, "-D"))
-            params = dict(cfg.parameters)
-            params.update(_kv(args.param, "-G"))
-            src = Sources(files=files, top=top, include_dirs=cfg.include_dirs + args.include,
-                          defines=defines, parameters=params,
-                          frontend=args.frontend or cfg.frontend)
-            netlist_path, front_notes = synthesize(src, keep_dir=args.keep)
+        if not top and not (len(files) == 1 and files[0].lower().endswith(".json")):
+            print("clockcross: --top is required when reading source files", file=sys.stderr)
+            return 2
+        defines = dict(cfg.defines)
+        defines.update(_kv(args.define, "-D"))
+        params = dict(cfg.parameters)
+        params.update(_kv(args.param, "-G"))
+        netlist, front_notes = read_design(
+            files, top, include_dirs=cfg.include_dirs + args.include, defines=defines,
+            parameters=params, frontend=args.frontend or cfg.frontend, keep_dir=args.keep)
 
-        res = analyze(load(netlist_path, top), o)
+        res = analyze(netlist, o)
         res.notes += front_notes + sdc_notes
         res.notes += apply_waivers(res.findings, cfg.waivers)
     except FrontendError as e:
