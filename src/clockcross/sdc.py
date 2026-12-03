@@ -45,6 +45,7 @@ def _split_commands(text: str) -> List[Tuple[int, str]]:
     """Split into commands on newlines and ';' outside braces/brackets/quotes."""
     out: List[Tuple[int, str]] = []
     buf: List[str] = []
+    blank = True                        # buf holds only whitespace so far
     depth_brace = depth_bracket = 0
     in_quote = False
     line = start = 1
@@ -64,9 +65,10 @@ def _split_commands(text: str) -> List[Tuple[int, str]]:
                 i += 3
                 continue
             buf.append(text[i:i + 2])
+            blank = False
             i += 2
             continue
-        if c == "#" and not in_quote and depth_brace == 0 and not "".join(buf).strip():
+        if c == "#" and not in_quote and depth_brace == 0 and blank:
             while i < n and text[i] != "\n":
                 i += 1
             continue
@@ -86,6 +88,7 @@ def _split_commands(text: str) -> List[Tuple[int, str]]:
             if cmd:
                 out.append((start, cmd))
             buf = []
+            blank = True
             if c == "\n":
                 line += 1
             start = line
@@ -94,6 +97,8 @@ def _split_commands(text: str) -> List[Tuple[int, str]]:
         if c == "\n":
             line += 1
         buf.append(c)
+        if not c.isspace():
+            blank = False
         i += 1
     cmd = "".join(buf).strip()
     if cmd:

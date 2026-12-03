@@ -8,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 
 class FrontendError(Exception):
@@ -33,6 +34,8 @@ class Sources:
     # Run Yosys with a minimal environment, no stdin, and its temporary files
     # inside the work directory (for callers that pass untrusted arguments).
     isolated: bool = False
+    # For an isolated run: the files Yosys may see (default: design_reads).
+    reads: Optional[List[str]] = None
 
 
 def _which_on_path(name: str) -> Optional[str]:
@@ -48,7 +51,13 @@ def _which_on_path(name: str) -> Optional[str]:
 
 
 def yosys_command() -> List[str]:
-    """Native Yosys if present, otherwise the WebAssembly build from PyPI."""
+    """Native Yosys if present, otherwise the WebAssembly build from PyPI.
+
+    An isolated run always uses the WebAssembly build: it is the one that can
+    be confined to the work directory.
+    """
+    if _SANDBOX.get():
+        return _yowasp_command()
     env = os.environ.get("CLOCKCROSS_YOSYS")
     if env:
         if not os.path.isabs(env):
@@ -57,6 +66,10 @@ def yosys_command() -> List[str]:
     exe = _which_on_path("yosys")
     if exe:
         return [exe]
+    return _yowasp_command()
+
+
+def _yowasp_command() -> List[str]:
     try:
         import yowasp_yosys  # noqa: F401
     except ImportError:
@@ -78,7 +91,9 @@ _STRING = re.compile(r'"([^"\n]{1,4096})"')
 MAX_DESIGN_READS = 20000
 
 
-def design_reads(files: List[str], include_dirs: List[str]) -> List[str]:
+def design_reads(files: List[str], include_dirs: List[str],
+                 admit: Optional[Callable[[str], object]] = None,
+                 max_bytes: Optional[int] = None) -> List[str]:
     """Every file the readers can open for these sources.
 
     That is the sources, the files they `include (resolved as the Verilog
@@ -87,6 +102,9 @@ def design_reads(files: List[str], include_dirs: List[str]) -> List[str]:
     $readmemh/$readmemb paths. Every candidate that exists is listed, so the
     list covers whichever one a reader picks. An include whose name comes from
     a macro cannot be resolved without preprocessing and is refused.
+
+    ``admit`` is called with each file before it is opened and may raise to
+    refuse it; ``max_bytes`` refuses larger files.
     """
     out: List[str] = []
     seen: Set[str] = set()
@@ -98,6 +116,10 @@ def design_reads(files: List[str], include_dirs: List[str]) -> List[str]:
             return False
         if len(seen) >= MAX_DESIGN_READS:
             raise FrontendError(f"the design reads more than {MAX_DESIGN_READS} files")
+        if admit is not None:
+            admit(os.path.abspath(path))
+        if max_bytes is not None and os.path.getsize(path) > max_bytes:
+            raise FrontendError(f"{path} is larger than {max_bytes} bytes")
         seen.add(key)
         out.append(os.path.abspath(path))
         return True
@@ -197,7 +219,55 @@ def prune_sources(files: List[str], top: str) -> List[str]:
     return [f for f in files if f in keep]
 
 
+_GUEST_ROOT = "/work"
+
+
+class _Sandbox:
+    """A copy of the admitted files inside the work directory.
+
+    An isolated run gives the WebAssembly Yosys this directory and nothing
+    else, so a file the sources reach in a way design_reads did not foresee
+    (a stringified macro include, a computed $readmemh path) does not exist
+    for Yosys rather than being read.
+    """
+
+    def __init__(self, workdir: str, reads: List[str], include_dirs: List[str]):
+        self.prefixes: Dict[str, str] = {}      # guest prefix -> host prefix
+        for p in reads:
+            dst = os.path.join(workdir, *self._rel(p).split("/"))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(p, dst)
+        for d in include_dirs:
+            os.makedirs(os.path.join(workdir, *self._rel(d).split("/")), exist_ok=True)
+
+    def _rel(self, host: str) -> str:
+        drive, rest = os.path.splitdrive(os.path.abspath(host))
+        drive = drive.replace("\\", "/")
+        root = drive.strip("/").replace(":", "") or "root"
+        self.prefixes[f"{_GUEST_ROOT}/fs/{root}/"] = drive + "/" if drive else "/"
+        return f"fs/{root}/" + rest.replace("\\", "/").lstrip("/")
+
+    def guest(self, host: str) -> str:
+        return f"{_GUEST_ROOT}/{self._rel(host)}".rstrip("/")
+
+    def host_text(self, text: str) -> str:
+        for guest, host in sorted(self.prefixes.items(), key=lambda kv: -len(kv[0])):
+            text = text.replace(guest, host)
+        return text
+
+
+_SANDBOX: "ContextVar[Optional[_Sandbox]]" = ContextVar("clockcross_sandbox", default=None)
+
+
+def _work(name: str) -> str:
+    """A file in the work directory, as Yosys must name it."""
+    return f"{_GUEST_ROOT}/{name}" if _SANDBOX.get() else name
+
+
 def _fwd(path: str) -> str:
+    sandbox = _SANDBOX.get()
+    if sandbox:
+        return sandbox.guest(path)
     return os.path.abspath(path).replace("\\", "/")
 
 
@@ -214,7 +284,7 @@ def _tail_script(top: str) -> List[str]:
         "flatten",
         "opt_expr -mux_undef",
         "opt_clean",
-        "write_json out.json",
+        f"write_json {_work('out.json')}",
     ]
 
 
@@ -239,7 +309,7 @@ def _slang_script(src: Sources, workdir: str, plugin: bool,
         cmd += " --empty-blackboxes"
     for name in relax:
         cmd += f" -Wno-{name}"
-    cmd += " -f files.f"
+    cmd += f" -f {_work('files.f')}"
     script = (["plugin -i slang"] if plugin else []) + [cmd] + _tail_script(src.top)
     return script
 
@@ -275,6 +345,11 @@ def _isolated_env(workdir: str) -> Dict[str, str]:
     tmp = os.path.join(workdir, "tmp")
     os.makedirs(tmp, exist_ok=True)
     env.update(TMP=tmp, TEMP=tmp, TMPDIR=tmp)
+    if _SANDBOX.get():
+        # The work directory is the current directory of the run and the only
+        # directory mounted (YOWASP_MOUNT entries are split at ":", so a
+        # Windows drive path cannot be named there).
+        env["YOWASP_MOUNT"] = f"{_GUEST_ROOT}=."
     return env
 
 
@@ -286,7 +361,7 @@ def _run(script: List[str], workdir: str, timeout: float,
     if os.path.exists(out):
         os.remove(out)
     try:
-        return subprocess.run(yosys_command() + ["-q", "-s", "run.ys"], cwd=workdir,
+        return subprocess.run(yosys_command() + ["-q", "-s", _work("run.ys")], cwd=workdir,
                               capture_output=True, text=True, timeout=timeout,
                               encoding="utf-8", errors="replace",
                               stdin=subprocess.DEVNULL,
@@ -338,6 +413,26 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
             raise FrontendError(f"source file not found: {f}")
     workdir = keep_dir or tempfile.mkdtemp(prefix="clockcross_")
     os.makedirs(workdir, exist_ok=True)
+    if not src.isolated:
+        return _synthesize(src, workdir)
+    reads = list(src.reads) if src.reads is not None else design_reads(src.files, src.include_dirs)
+    sandbox = _Sandbox(workdir, list(dict.fromkeys(list(src.files) + reads)), src.include_dirs)
+    token = _SANDBOX.set(sandbox)
+    try:
+        out, notes = _synthesize(src, workdir)
+    except FrontendError as exc:
+        raise FrontendError(sandbox.host_text(str(exc)), sandbox.host_text(exc.log)) from None
+    finally:
+        _SANDBOX.reset(token)
+    # Source locations in the netlist name the copies; point them at the originals.
+    with open(out, "r", encoding="utf-8") as fh:
+        text = sandbox.host_text(fh.read())
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return out, [sandbox.host_text(n) for n in notes]
+
+
+def _synthesize(src: Sources, workdir: str) -> Tuple[str, List[str]]:
     out = os.path.join(workdir, "out.json")
     deadline = time.monotonic() + src.timeout
 

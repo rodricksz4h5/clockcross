@@ -23,6 +23,7 @@ DEFAULT_PAGE = 50
 MAX_LISTED = 100                # clock domains and notes returned inline
 CACHE_RESULTS = 4
 YOSYS_SECONDS = 600             # every Yosys run of one tool call together
+MAX_READ_BYTES = 64 * 1024 * 1024  # one file the design reads
 GLOB_ENTRIES = 200_000          # directory entries one glob may visit
 GLOB_SECONDS = 20
 SEVERITIES = ("error", "warning", "info")
@@ -242,6 +243,14 @@ def _fingerprint(paths: List[str]) -> List[Tuple[str, int, int]]:
     return out
 
 
+def _yowasp_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("yowasp-yosys")
+    except Exception:
+        return "unknown"
+
+
 class _YosysRefused(ValueError):
     def __init__(self, message: str, log: str):
         super().__init__(message)
@@ -254,7 +263,7 @@ def _run(args: dict):
     from clockcross import __version__
     from clockcross.api import check
     from clockcross.config import Config, load_config
-    from clockcross.frontend import FrontendError, design_reads, yosys_command
+    from clockcross.frontend import FrontendError, design_reads
 
     cfg = Config()
     config_path = None
@@ -283,14 +292,13 @@ def _run(args: dict):
     if netlist:
         reads = files
     else:
-        reads = [_admit(p, "file read by the design")
-                 for p in design_reads(files, cfg.include_dirs + include_dirs)]
-    try:
-        yosys = [] if netlist else yosys_command()
-    except FrontendError as exc:
-        raise ValueError(str(exc)) from None
+        # Each file is admitted before it is opened; the sandbox Yosys runs in
+        # holds copies of exactly these files and nothing else.
+        reads = design_reads(files, cfg.include_dirs + include_dirs,
+                             admit=lambda p: _admit(p, "file read by the design"),
+                             max_bytes=MAX_READ_BYTES)
     key = json.dumps({
-        "clockcross": __version__, "yosys": yosys,
+        "clockcross": __version__, "yosys": _yowasp_version(),
         "config": config_path and _fingerprint([config_path]),
         "reads": _fingerprint(reads), "files": files, "inc": cfg.include_dirs + include_dirs,
         "sdc": _fingerprint(sdc + ([cfg.sdc] if cfg.sdc else [])),
@@ -303,7 +311,8 @@ def _run(args: dict):
     try:
         res = check(cfg, files=files, top=top, include_dirs=include_dirs, defines=defines,
                     parameters=parameters, sdc=sdc, frontend=frontend,
-                    resolve_links=False, isolated=True, timeout=YOSYS_SECONDS)
+                    resolve_links=False, isolated=True, timeout=YOSYS_SECONDS,
+                    reads=None if netlist else reads)
     except FrontendError as exc:
         raise _YosysRefused(str(exc), _redact(exc.log, reads)) from None
     entry = (res, cfg.fail_on)

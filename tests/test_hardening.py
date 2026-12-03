@@ -109,3 +109,101 @@ def test_sdc_unterminated_brace_does_not_hang():
     t.start()
     t.join(10)
     assert done == ["a${b"], "an unterminated ${ must be kept as text, not loop"
+
+
+_LEAKS = [
+    ("macro-include", "`define INC(f) `include `\"f`\"\n"
+     "module leak(input logic clk, output logic q);\n  `INC(sec/.env) u_x(.clk(clk));\n"
+     "  assign q = clk;\nendmodule\n"),
+    ("string-comment", 'module leak(input logic clk, output logic q);\n  localparam string S = "/*";\n'
+     '`include "sec/.env"\n  // */\n  assign q = clk;\nendmodule\n'),
+    ("computed-readmem", 'module leak(input logic clk, output logic [31:0] q);\n  logic [31:0] m [0:1];\n'
+     '  initial $readmemh({"se", "c/data.hex"}, m);\n  assign q = m[0];\nendmodule\n'),
+]
+
+
+def _leak_design(tmp_path, source):
+    sec = tmp_path / "sec"
+    sec.mkdir()
+    (sec / ".env").write_text("ghp_SECRETTOKEN123\n")
+    (sec / "data.hex").write_text("deadbeef\n12345678\n")
+    src = tmp_path / "leak.sv"
+    # The computed memory path is absolute, split in two so no single literal names it.
+    hexpath = str(sec / "data.hex").replace("\\", "/")
+    src.write_text(source.replace('{"se", "c/data.hex"}', '{"%s", "%s"}' % (hexpath[:4], hexpath[4:])))
+    return str(src)
+
+
+def _seen_by_yosys(work):
+    """The secret's text in the netlist, or memory-init bits loaded from a file."""
+    p = os.path.join(work, "out.json")
+    if not os.path.exists(p):
+        return False
+    text = open(p, encoding="utf-8").read()
+    if "ghp_SECRETTOKEN123" in text:
+        return True
+    import json
+    for module in json.loads(text)["modules"].values():
+        for cell in module["cells"].values():
+            if cell["type"].startswith("$meminit") and "1" in cell["connections"].get("DATA", []):
+                return True
+    return False
+
+
+@pytest.mark.parametrize("name, source", _LEAKS)
+@pytest.mark.parametrize("frontend", ["slang", "verilog"])
+def test_isolated_yosys_sees_only_the_admitted_files(tmp_path, name, source, frontend):
+    src = _leak_design(tmp_path, source)
+    work = str(tmp_path / "work")
+    try:
+        check(files=[src], top="leak", frontend=frontend, isolated=True, keep_dir=work)
+    except FrontendError as exc:
+        assert "ghp_SECRETTOKEN123" not in exc.log
+    assert not _seen_by_yosys(work)
+    assert not (tmp_path / "work" / "fs").joinpath("x").exists()
+    copies = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(work, "fs")) for f in fs]
+    assert all(os.path.basename(c) == "leak.sv" for c in copies)
+
+
+def test_without_isolation_the_computed_memory_file_is_read(tmp_path):
+    # The same design read normally does pick up the file, so the test above
+    # is checking a real read path.
+    src = _leak_design(tmp_path, _LEAKS[2][1])
+    work = str(tmp_path / "work")
+    check(files=[src], top="leak", frontend="verilog", keep_dir=work)
+    assert _seen_by_yosys(work)
+
+
+def test_design_reads_admits_each_file_before_opening_it(tmp_path, monkeypatch):
+    (tmp_path / "secret.vh").write_text("x\n")
+    top = tmp_path / "top.sv"
+    top.write_text('`include "secret.vh"\nmodule top; endmodule\n')
+    opened = []
+    real_open = open
+
+    def spy(path, *a, **k):
+        opened.append(os.path.basename(str(path)))
+        return real_open(path, *a, **k)
+    monkeypatch.setattr("builtins.open", spy)
+
+    def admit(path):
+        if path.endswith("secret.vh"):
+            raise ValueError("refused")
+    with pytest.raises(ValueError, match="refused"):
+        design_reads([str(top)], [], admit=admit)
+    assert "secret.vh" not in opened
+
+
+def test_design_reads_refuses_oversized_files(tmp_path):
+    big = tmp_path / "big.sv"
+    big.write_text("x" * 2048)
+    with pytest.raises(FrontendError, match="larger than"):
+        design_reads([str(big)], [], max_bytes=1024)
+
+
+def test_sdc_comment_handling_stays_linear():
+    import time
+    from clockcross.sdc import _split_commands
+    start = time.monotonic()
+    _split_commands("x" + "#" * 400_000)
+    assert time.monotonic() - start < 5

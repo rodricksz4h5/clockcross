@@ -248,3 +248,45 @@ def test_options_are_checked_before_the_design_is_read(monkeypatch, args, messag
 def test_crossing_options_are_checked():
     out = call(tools.cdc_crossings, files=[CDC], top="bad_bus", status="unsafe")
     assert out["ok"] is False and "status" in out["error"]
+
+
+# --- second review: reads the pre-scan cannot see stay outside the sandbox ------
+TOKEN = "ghp_SECRETTOKEN123"
+
+
+def _secret_dir(tmp_path):
+    sec = tmp_path / "sec"
+    sec.mkdir()
+    (sec / ".env").write_text(TOKEN + "\n")
+    (sec / "data.hex").write_text("deadbeef\n12345678\n")
+    return sec
+
+
+@pytest.mark.parametrize("source", [
+    # A1: include name built by macro stringification
+    "`define INC(f) `include `\"f`\"\n"
+    "module leak(input logic clk, output logic q);\n  `INC(sec/.env) u_x(.clk(clk));\n"
+    "  assign q = clk;\nendmodule\n",
+    # A2: a "/*" inside a string hides the include from a comment-stripping scan
+    'module leak(input logic clk, output logic q);\n  localparam string S = "/*";\n'
+    '`include "sec/.env"\n  // */\n  assign q = clk;\nendmodule\n',
+    # A3: a memory file named by a constant expression
+    'module leak(input logic clk, output logic [31:0] q);\n  logic [31:0] m [0:1];\n'
+    '  initial $readmemh({"se", "c/data.hex"}, m);\n  assign q = m[0];\nendmodule\n',
+])
+@pytest.mark.parametrize("frontend", ["slang", "verilog"])
+def test_files_reached_around_the_scan_are_not_visible_to_yosys(tmp_path, source, frontend):
+    _secret_dir(tmp_path)
+    src = tmp_path / "leak.sv"
+    src.write_text(source)
+    out = call(tools.cdc_check, files=[str(src)], top="leak", frontend=frontend)
+    rows = call(tools.cdc_crossings, files=[str(src)], top="leak", frontend=frontend)
+    text = json.dumps(out) + json.dumps(rows)
+    assert TOKEN not in text and "deadbeef" not in text.lower()
+
+
+def test_locations_name_the_original_files(tmp_path):
+    out = call(tools.cdc_check, files=[CDC], top="bad_bus")
+    locs = [i["to_location"] for i in out["findings"]["items"] if i.get("to_location")]
+    assert locs and all("/work/fs/" not in l for l in locs)
+    assert any(os.path.basename(CDC) in l for l in locs)
