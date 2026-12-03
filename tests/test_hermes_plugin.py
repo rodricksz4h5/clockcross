@@ -288,5 +288,7 @@ def test_files_reached_around_the_scan_are_not_visible_to_yosys(tmp_path, source
 def test_locations_name_the_original_files(tmp_path):
     out = call(tools.cdc_check, files=[CDC], top="bad_bus")
     locs = [i["to_location"] for i in out["findings"]["items"] if i.get("to_location")]
-    assert locs and all("/work/fs/" not in l for l in locs)
-    assert any(os.path.basename(CDC) in l for l in locs)
+    assert locs and all("work/fs/" not in l for l in locs)
+    # clockcross shows locations relative to the working directory when it can
+    real = os.path.normcase(os.path.abspath(CDC))
+    assert any(os.path.normcase(os.path.abspath(l.rsplit(":", 1)[0])) == real for l in locs), locs

@@ -207,3 +207,11 @@ def test_sdc_comment_handling_stays_linear():
     start = time.monotonic()
     _split_commands("x" + "#" * 400_000)
     assert time.monotonic() - start < 5
+
+
+def test_a_file_first_seen_as_a_string_is_still_scanned_for_includes(tmp_path):
+    (tmp_path / "defs.svh").write_text("`define X 1\n")
+    (tmp_path / "b.sv").write_text('`include "defs.svh"\nmodule b; endmodule\n')
+    (tmp_path / "a.sv").write_text('module a; localparam string S = "b.sv"; endmodule\n')
+    reads = design_reads([str(tmp_path / "a.sv"), str(tmp_path / "b.sv")], [])
+    assert str(tmp_path / "defs.svh") in reads

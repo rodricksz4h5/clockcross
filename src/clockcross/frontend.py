@@ -129,10 +129,16 @@ def design_reads(files: List[str], include_dirs: List[str],
             return [name] if os.path.isfile(name) else []
         return [p for p in (os.path.join(d, name) for d in [here] + search) if os.path.isfile(p)]
 
+    scanned: Set[str] = set()
     while work:
         f = work.pop(0)
-        if not add(f):
+        add(f)
+        # A file first met as a string literal is listed but not scanned; it is
+        # scanned when it turns up as a source or an include.
+        key = os.path.normcase(f)
+        if key in scanned:
             continue
+        scanned.add(key)
         try:
             with open(f, "r", encoding="utf-8", errors="replace") as fh:
                 text = _COMMENT.sub(" ", fh.read())
@@ -244,7 +250,10 @@ class _Sandbox:
         drive, rest = os.path.splitdrive(os.path.abspath(host))
         drive = drive.replace("\\", "/")
         root = drive.strip("/").replace(":", "") or "root"
-        self.prefixes[f"{_GUEST_ROOT}/fs/{root}/"] = drive + "/" if drive else "/"
+        host_root = drive + "/" if drive else "/"
+        # Yosys writes source locations without the leading "/".
+        self.prefixes[f"{_GUEST_ROOT}/fs/{root}/"] = host_root
+        self.prefixes[f"{_GUEST_ROOT.lstrip('/')}/fs/{root}/"] = host_root
         return f"fs/{root}/" + rest.replace("\\", "/").lstrip("/")
 
     def guest(self, host: str) -> str:
