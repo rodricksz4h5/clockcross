@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -26,15 +27,34 @@ class Sources:
     parameters: Dict[str, str] = field(default_factory=dict)
     frontend: str = "auto"          # auto | slang | verilog
     allow_blackboxes: bool = True
-    timeout: int = 1800
+    timeout: int = 1800             # seconds for all Yosys runs of one read
+    # Follow Git symbolic-link stubs (a small file holding a link target).
+    resolve_links: bool = True
+    # Run Yosys with a minimal environment, no stdin, and its temporary files
+    # inside the work directory (for callers that pass untrusted arguments).
+    isolated: bool = False
+
+
+def _which_on_path(name: str) -> Optional[str]:
+    """shutil.which over absolute PATH entries only.
+
+    On Windows shutil.which also looks in the current directory first, so a
+    yosys.exe in whatever directory the caller runs from would be executed.
+    """
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if d and os.path.isabs(d)]
+    exe = shutil.which(name, path=os.pathsep.join(dirs)) if dirs else None
+    return os.path.abspath(exe) if exe and os.path.isabs(exe) else None
 
 
 def yosys_command() -> List[str]:
     """Native Yosys if present, otherwise the WebAssembly build from PyPI."""
     env = os.environ.get("CLOCKCROSS_YOSYS")
     if env:
+        if not os.path.isabs(env):
+            raise FrontendError(f"CLOCKCROSS_YOSYS must be an absolute path, not '{env}'")
         return [env]
-    exe = shutil.which("yosys")
+    exe = _which_on_path("yosys")
     if exe:
         return [exe]
     try:
@@ -52,6 +72,63 @@ _DEFINITION = re.compile(
     r"(?:static\s+|automatic\s+)?([A-Za-z_][A-Za-z0-9_$]*)")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _RELAXABLE = re.compile(r"ERROR:.*\[-W([a-z0-9-]+)\]")
+_INCLUDE = re.compile(r'`include\s*(?:"([^"\n]*)"|<([^>\n]*)>|(`?[A-Za-z_][A-Za-z0-9_$]*))')
+_READMEM = re.compile(r'\$readmem[hb]\s*\(\s*"([^"\n]*)"')
+_STRING = re.compile(r'"([^"\n]{1,4096})"')
+MAX_DESIGN_READS = 20000
+
+
+def design_reads(files: List[str], include_dirs: List[str]) -> List[str]:
+    """Every file the readers can open for these sources.
+
+    That is the sources, the files they `include (resolved as the Verilog
+    readers do: an absolute path, else next to the including file, else in an
+    include directory; followed recursively) and memory files named by literal
+    $readmemh/$readmemb paths. Every candidate that exists is listed, so the
+    list covers whichever one a reader picks. An include whose name comes from
+    a macro cannot be resolved without preprocessing and is refused.
+    """
+    out: List[str] = []
+    seen: Set[str] = set()
+    work = [os.path.abspath(f) for f in files]
+
+    def add(path: str) -> bool:
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
+            return False
+        if len(seen) >= MAX_DESIGN_READS:
+            raise FrontendError(f"the design reads more than {MAX_DESIGN_READS} files")
+        seen.add(key)
+        out.append(os.path.abspath(path))
+        return True
+
+    def candidates(name: str, here: str, search: List[str]) -> List[str]:
+        if os.path.isabs(name):
+            return [name] if os.path.isfile(name) else []
+        return [p for p in (os.path.join(d, name) for d in [here] + search) if os.path.isfile(p)]
+
+    while work:
+        f = work.pop(0)
+        if not add(f):
+            continue
+        try:
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                text = _COMMENT.sub(" ", fh.read())
+        except OSError:
+            continue
+        here = os.path.dirname(f)
+        for quoted, angled, macro in _INCLUDE.findall(text):
+            if macro:
+                raise FrontendError(
+                    f"{f}: `include {macro} names its file through a macro, which is not supported")
+            work += [os.path.abspath(p) for p in candidates(quoted or angled, here, include_dirs)]
+        # A memory file may be named through a parameter, so every string
+        # literal that names an existing file counts as a file the design reads.
+        for name in _READMEM.findall(text) + _STRING.findall(text):
+            if name.strip():
+                for p in candidates(name, here, []):
+                    add(p)
+    return out
 
 
 def resolve_link_stubs(files: List[str]) -> List[str]:
@@ -147,10 +224,12 @@ def _slang_script(src: Sources, workdir: str, plugin: bool,
     lines = []
     for d in src.include_dirs:
         lines.append(f"-I {_q(d)}")
+    # Quoted, so a single quote (8'hFF) or "#" in a value is not read as a
+    # quote or a comment by the command-file reader.
     for k, v in src.defines.items():
-        lines.append(f"-D {k}={v}" if v not in ("", None) else f"-D {k}")
+        lines.append(f'-D "{k}={v}"' if v not in ("", None) else f"-D {k}")
     for k, v in src.parameters.items():
-        lines.append(f"-G {k}={v}")
+        lines.append(f'-G "{k}={v}"')
     for f in (files if files is not None else src.files):
         lines.append(_q(f))
     with open(os.path.join(workdir, "files.f"), "w", encoding="utf-8") as fh:
@@ -178,7 +257,23 @@ def _verilog_script(src: Sources, files: Optional[List[str]] = None) -> List[str
     return script + _tail_script(src.top)
 
 
-def _run(script: List[str], workdir: str, timeout: int) -> subprocess.CompletedProcess:
+# What Yosys, and the Python that runs the WebAssembly build, need from the
+# environment; anything else (tokens, keys) stays out of an isolated run.
+_ISOLATED_ENV = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+                 "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "XDG_CACHE_HOME",
+                 "LANG", "LC_ALL", "PYTHONHOME", "PYTHONPATH", "YOWASP_CACHE_DIR")
+
+
+def _isolated_env(workdir: str) -> Dict[str, str]:
+    env = {k: os.environ[k] for k in _ISOLATED_ENV if k in os.environ}
+    tmp = os.path.join(workdir, "tmp")
+    os.makedirs(tmp, exist_ok=True)
+    env.update(TMP=tmp, TEMP=tmp, TMPDIR=tmp)
+    return env
+
+
+def _run(script: List[str], workdir: str, timeout: float,
+         isolated: bool = False) -> subprocess.CompletedProcess:
     with open(os.path.join(workdir, "run.ys"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(script) + "\n")
     out = os.path.join(workdir, "out.json")
@@ -187,9 +282,11 @@ def _run(script: List[str], workdir: str, timeout: int) -> subprocess.CompletedP
     try:
         return subprocess.run(yosys_command() + ["-q", "-s", "run.ys"], cwd=workdir,
                               capture_output=True, text=True, timeout=timeout,
-                              encoding="utf-8", errors="replace")
+                              encoding="utf-8", errors="replace",
+                              stdin=subprocess.DEVNULL,
+                              env=_isolated_env(workdir) if isolated else None)
     except subprocess.TimeoutExpired:
-        raise FrontendError(f"Yosys did not finish within {timeout} s")
+        raise FrontendError(f"Yosys did not finish within {int(timeout)} s")
 
 
 def _errors(proc: subprocess.CompletedProcess) -> str:
@@ -201,10 +298,13 @@ def _errors(proc: subprocess.CompletedProcess) -> str:
 
 
 _SCRIPT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
+_DEFINE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 # Yosys splits a script line into commands at ";" and tokens at whitespace and
 # double quotes, so a value holding any of them could add its own commands.
-_SCRIPT_VALUE = re.compile(r"[^\s;\"\x00-\x1f\x7f]*\Z")
-_SCRIPT_PATH = re.compile(r"[^;\"\x00-\x1f\x7f]+\Z")
+# slang expands $VAR, ${VAR} and $(VAR) in the command file that carries the
+# defines and paths, so "$" is refused there too.
+_SCRIPT_VALUE = re.compile(r"[^\s;\"$\x00-\x1f\x7f]*\Z")
+_SCRIPT_PATH = re.compile(r"[^;\"$\x00-\x1f\x7f]+\Z")
 
 
 def check_script_inputs(src: Sources, paths: Optional[List[str]] = None) -> None:
@@ -213,14 +313,15 @@ def check_script_inputs(src: Sources, paths: Optional[List[str]] = None) -> None
         raise FrontendError(f"top module '{src.top}' is not a plain identifier")
     for kind, items in (("define", src.defines), ("parameter", src.parameters)):
         for k, v in items.items():
-            if not _SCRIPT_NAME.match(k):
+            if not _DEFINE_NAME.match(k):
                 raise FrontendError(f"{kind} name '{k}' is not a plain identifier")
             if v is not None and not _SCRIPT_VALUE.match(str(v)):
                 raise FrontendError(
-                    f"{kind} {k}: value '{v}' contains whitespace, ';', '\"' or a control character")
+                    f"{kind} {k}: value '{v}' contains whitespace, ';', '\"', '$' "
+                    "or a control character")
     for path in list(src.include_dirs) + list(paths if paths is not None else src.files):
         if not _SCRIPT_PATH.match(os.path.abspath(path)):
-            raise FrontendError(f"path '{path}' contains ';', '\"' or a control character")
+            raise FrontendError(f"path '{path}' contains ';', '\"', '$' or a control character")
 
 
 def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[str]]:
@@ -232,10 +333,17 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
     workdir = keep_dir or tempfile.mkdtemp(prefix="clockcross_")
     os.makedirs(workdir, exist_ok=True)
     out = os.path.join(workdir, "out.json")
+    deadline = time.monotonic() + src.timeout
+
+    def run(script: List[str]) -> subprocess.CompletedProcess:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise FrontendError(f"Yosys did not finish within {src.timeout} s")
+        return _run(script, workdir, left, src.isolated)
 
     if src.frontend not in ("auto", "slang", "verilog"):
         raise FrontendError(f"unknown frontend '{src.frontend}'")
-    all_files = resolve_link_stubs(src.files)
+    all_files = resolve_link_stubs(src.files) if src.resolve_links else list(src.files)
     check_script_inputs(src, all_files)
     needed = prune_sources(all_files, src.top)
     file_sets = [needed] if len(needed) == len(all_files) else [needed, all_files]
@@ -249,8 +357,7 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
         for fs in file_sets:
             relax: List[str] = []
             while slang_mode != "none":
-                proc = _run(_slang_script(src, workdir, slang_mode == "plugin", fs, tuple(relax)),
-                            workdir, src.timeout)
+                proc = run(_slang_script(src, workdir, slang_mode == "plugin", fs, tuple(relax)))
                 if ok(proc):
                     notes = []
                     if relax:
@@ -279,7 +386,7 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
 
     verilog_error = ""
     if src.frontend in ("auto", "verilog"):
-        proc = _run(_verilog_script(src, needed), workdir, src.timeout)
+        proc = run(_verilog_script(src, needed))
         if ok(proc):
             notes = []
             if slang_error:

@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from .analysis import Options, Result, analyze
 from .config import Config, ConfigError, apply_waivers
-from .frontend import Sources, synthesize
+from .frontend import Sources, design_reads, synthesize  # noqa: F401  (design_reads re-exported)
 from .netlist import Netlist, load
 from .sdc import load_sdc
 
@@ -48,7 +48,10 @@ def read_design(files: Sequence[str], top: Optional[str], *,
                 defines: Optional[Dict[str, str]] = None,
                 parameters: Optional[Dict[str, str]] = None,
                 frontend: str = "auto",
-                keep_dir: Optional[str] = None) -> Tuple[Netlist, List[str]]:
+                keep_dir: Optional[str] = None,
+                resolve_links: bool = True,
+                isolated: bool = False,
+                timeout: Optional[int] = None) -> Tuple[Netlist, List[str]]:
     """Read sources (through Yosys) or one Yosys JSON netlist.
 
     Without keep_dir the Yosys work directory is removed before returning.
@@ -59,7 +62,9 @@ def read_design(files: Sequence[str], top: Optional[str], *,
         raise ConfigError("a top module is required to read source files")
     src = Sources(files=list(files), top=top, include_dirs=list(include_dirs),
                   defines=dict(defines or {}), parameters=dict(parameters or {}),
-                  frontend=frontend or "auto")
+                  frontend=frontend or "auto", resolve_links=resolve_links, isolated=isolated)
+    if timeout:
+        src.timeout = timeout
     if keep_dir:
         path, notes = synthesize(src, keep_dir=keep_dir)
         return load(path, top), notes
@@ -72,7 +77,9 @@ def check(cfg: Optional[Config] = None, *, files: Sequence[str] = (),
           top: Optional[str] = None, include_dirs: Sequence[str] = (),
           defines: Optional[Dict[str, str]] = None,
           parameters: Optional[Dict[str, str]] = None, sdc: Sequence[str] = (),
-          frontend: Optional[str] = None, keep_dir: Optional[str] = None) -> Result:
+          frontend: Optional[str] = None, keep_dir: Optional[str] = None,
+          resolve_links: bool = True, isolated: bool = False,
+          timeout: Optional[int] = None) -> Result:
     """Check one design: a project file's settings, extended by the arguments."""
     cfg = cfg or Config()
     o = cfg.options
@@ -84,7 +91,8 @@ def check(cfg: Optional[Config] = None, *, files: Sequence[str] = (),
         paths, top or cfg.top, include_dirs=cfg.include_dirs + list(include_dirs),
         defines={**cfg.defines, **(defines or {})},
         parameters={**cfg.parameters, **(parameters or {})},
-        frontend=frontend or cfg.frontend, keep_dir=keep_dir)
+        frontend=frontend or cfg.frontend, keep_dir=keep_dir,
+        resolve_links=resolve_links, isolated=isolated, timeout=timeout)
     res = analyze(netlist, o)
     res.notes += front_notes + sdc_notes
     res.notes += apply_waivers(res.findings, cfg.waivers)

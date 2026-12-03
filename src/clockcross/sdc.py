@@ -19,6 +19,11 @@ class SdcError(Exception):
     pass
 
 
+# Longest value a variable substitution may produce: `set a $a$a` doubles a
+# value per line, so a few lines could otherwise fill memory.
+MAX_VALUE = 64 * 1024
+
+
 @dataclass
 class Sdc:
     clocks: Dict[str, str] = field(default_factory=dict)      # name -> net ('' = virtual)
@@ -161,23 +166,31 @@ class _Parser:
         if "$" not in word:
             return word
         out = []
+        size = 0
         i = 0
         while i < len(word):
             if word[i] == "$":
                 j = i + 1
                 if j < len(word) and word[j] == "{":
                     k = word.find("}", j)
+                    if k < 0:                   # no closing brace: plain text
+                        out.append(word[i:])
+                        break
                     name = word[j + 1:k]
                     j = k + 1
                 else:
                     while j < len(word) and (word[j].isalnum() or word[j] == "_"):
                         j += 1
                     name = word[i + 1:j]
-                out.append(self.vars.get(name, ""))
+                piece = self.vars.get(name, "")
                 i = j
             else:
-                out.append(word[i])
+                piece = word[i]
                 i += 1
+            size += len(piece)
+            if size > MAX_VALUE:
+                raise SdcError(f"a substituted value grows past {MAX_VALUE} characters")
+            out.append(piece)
         return "".join(out)
 
     @staticmethod
