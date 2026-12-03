@@ -16,7 +16,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "yowasp-yosys>=0.50,<1",
+    "yowasp-yosys>=0.60,<1",
     "tomli>=2.0,<3; python_version < '3.11'",
 ]
 
