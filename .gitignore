@@ -7,3 +7,4 @@ dist/
 .pytest_cache/
 corpus/work/
 tests/.netlists/
+CATALOG-ENTRY*

@@ -57,16 +57,18 @@ needed.
   files you name, every file the sources `` `include `` (followed the way the
   Verilog readers resolve them) and every existing file a string literal in the
   sources names, which covers `$readmemh` memory files. Each of these is checked
-  against Hermes' read denylist before Yosys starts; an `` `include `` whose
-  name comes from a macro is refused. Yosys messages are returned only when they
-  point at one of these files.
-- Runs Yosys as a subprocess with a minimal environment, no stdin and a
-  10-minute budget for one call, in a temporary directory that is removed
-  afterwards: a native `yosys` from `CLOCKCROSS_YOSYS` (an absolute path) or an
-  absolute `PATH` entry if present, otherwise the `yowasp-yosys` WebAssembly build
-  through the current Python interpreter. Names, values and paths that could add
-  commands to the Yosys script or its command file are refused, and Git
-  symbolic-link stubs are not followed.
+  against Hermes' read denylist and a 64 MiB size limit before Yosys starts; an
+  `` `include `` whose name comes from a macro is refused.
+- Yosys always runs as the `yowasp-yosys` WebAssembly build through the current
+  Python interpreter, never a native `yosys`, so that it can be confined: it sees
+  only a temporary directory holding copies of the admitted files, and a file the
+  sources reach any other way (a computed `$readmemh` path, a macro-built
+  include) does not exist for it. The directory is removed afterwards.
+- Yosys runs as a subprocess with a minimal environment, no stdin and a
+  10-minute budget for one call. Names, values and paths that could add commands
+  to the Yosys script or its command file are refused, Git symbolic-link stubs
+  are not followed, and Yosys messages are returned only when they point at an
+  admitted file.
 - The WebAssembly build keeps a compiled cache of about 360 MB in the user cache
   directory (`YoWASP`), created on first use.
 - No network, no credentials, no background work, no self-update.
