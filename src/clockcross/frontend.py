@@ -249,8 +249,14 @@ def _verilog_script(src: Sources, files: Optional[List[str]] = None) -> List[str
     opts = "-sv -defer"
     for k, v in src.defines.items():
         opts += f" -D{k}={v}" if v not in ("", None) else f" -D{k}"
+    # read_verilog keeps quotes in an -I argument as part of the directory
+    # name, so the path goes unquoted and cannot hold whitespace.
     for d in src.include_dirs:
-        opts += f" -I{_q(d)}"
+        path = _fwd(d)
+        if any(c.isspace() for c in path):
+            raise FrontendError(f"the Verilog reader cannot use include directory '{d}' because "
+                                "it contains whitespace; use the slang reader")
+        opts += f" -I{path}"
     script = [f"read_verilog {opts} {_q(f)}" for f in (files if files is not None else src.files)]
     for k, v in src.parameters.items():
         script.append(f"chparam -set {k} {v} {src.top}")
@@ -386,7 +392,14 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
 
     verilog_error = ""
     if src.frontend in ("auto", "verilog"):
-        proc = run(_verilog_script(src, needed))
+        try:
+            script = _verilog_script(src, needed)
+        except FrontendError as exc:
+            if src.frontend == "verilog":
+                raise
+            raise FrontendError("Yosys could not read the design",
+                                slang_error or str(exc)) from None
+        proc = run(script)
         if ok(proc):
             notes = []
             if slang_error:

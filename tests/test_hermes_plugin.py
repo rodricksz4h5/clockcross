@@ -123,3 +123,128 @@ def test_repeated_requests_reuse_one_analysis(monkeypatch):
     call(tools.cdc_check, files=[nl], offset=1)
     call(tools.cdc_crossings, files=[nl])
     assert len(calls) == 1
+
+
+# --- the review's findings, as regressions ---------------------------------------
+def _project(tmp_path, body, include="body.vh"):
+    """A two-clock design whose crossing logic lives in an included file."""
+    inc = tmp_path / "inc"
+    inc.mkdir(exist_ok=True)
+    (inc / include).write_text(body)
+    top = tmp_path / "top.sv"
+    top.write_text(
+        "module top(input logic clk_a, input logic clk_b, input logic [3:0] d, output logic [3:0] y);\n"
+        "  logic [3:0] r, s1, s2;\n"
+        "  always_ff @(posedge clk_a) r <= d;\n"
+        f'  `include "{include}"\n'
+        "  assign y = s2;\n"
+        "endmodule\n")
+    return str(top), str(inc)
+
+
+SAFE = "always_ff @(posedge clk_b) begin s1 <= 4'd0; s2 <= s1; end\n"
+UNSAFE = "always_ff @(posedge clk_b) begin s1 <= 4'd0; s2 <= r; end\n"
+
+
+def test_an_included_file_is_checked_against_the_denylist(tmp_path, monkeypatch):
+    top, inc = _project(tmp_path, SAFE, include="secret.vh")
+    _fake_denylist(monkeypatch, lambda p: "denied by test" if "secret" in p else None)
+    out = call(tools.cdc_check, files=[top], top="top", include_dirs=[inc])
+    assert out["ok"] is False and "denied by test" in out["error"]
+
+
+def test_a_relative_include_outside_the_project_is_checked_too(tmp_path, monkeypatch):
+    (tmp_path / "secret").mkdir()
+    (tmp_path / "secret" / "env.vh").write_text("SECRETVALUE123\n")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "t.sv").write_text('module t; wire w; assign w =\n`include "../secret/env.vh"\n;\nendmodule\n')
+    _fake_denylist(monkeypatch, lambda p: "denied by test" if "secret" in p.replace("\\", "/") else None)
+    out = call(tools.cdc_check, files=[str(proj / "t.sv")], top="t")
+    assert out["ok"] is False and "denied by test" in out["error"]
+    assert "SECRETVALUE123" not in json.dumps(out)
+
+
+def test_yosys_messages_are_kept_only_when_they_point_at_admitted_files(tmp_path):
+    src = str(tmp_path / "t.sv")
+    lines = [
+        f"{src}:3: ERROR: syntax error, unexpected ';'",
+        f"{tmp_path / 'other.vh'}:1: ERROR: use of undeclared identifier 'SECRETVALUE123'",
+        "ERROR: use of undeclared identifier 'SECRETVALUE123'",
+        "ERROR: Module `\\sub' referenced in module `\\t' in cell `u_sub' is not part of the design.",
+        "ERROR: Can't open include file `defs.vh'!",
+        "hint: add the source file that defines the missing module",
+    ]
+    kept = tools._redact("\n".join(lines), [src])
+    assert "SECRETVALUE123" not in kept
+    assert kept.splitlines() == [lines[0]] + lines[3:]
+
+
+def test_a_changed_include_is_not_served_from_the_cache(tmp_path):
+    top, inc = _project(tmp_path, SAFE)
+    first = call(tools.cdc_check, files=[top], top="top", include_dirs=[inc], frontend="verilog")
+    assert first["ok"] and first["summary"]["error"] == 0
+    body = os.path.join(inc, "body.vh")
+    with open(body, "w") as fh:
+        fh.write(UNSAFE)
+    st = os.stat(body)
+    os.utime(body, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
+    second = call(tools.cdc_check, files=[top], top="top", include_dirs=[inc], frontend="verilog")
+    assert second["ok"] and second["summary"]["error"] >= 1
+
+
+def test_link_stubs_are_not_followed(tmp_path, monkeypatch):
+    secret = tmp_path / "secret.v"
+    secret.write_text("module secret_mod; endmodule\n")
+    stub = tmp_path / "stub.v"
+    stub.write_text(str(secret))
+    _fake_denylist(monkeypatch, lambda p: "denied by test" if p.endswith("secret.v") else None)
+    out = call(tools.cdc_check, files=[str(stub)], top="secret_mod")
+    assert out["ok"] is False and "denied" not in out["error"]   # read as source, never followed
+
+
+def test_globs_are_bounded(tmp_path, monkeypatch):
+    for i in range(30):
+        (tmp_path / f"d{i}").mkdir()
+    monkeypatch.setattr(tools, "GLOB_ENTRIES", 10)
+    out = call(tools.cdc_check, files=[str(tmp_path / "**" / "*.v")], top="x")
+    assert out["ok"] is False and "too much" in out["error"]
+
+
+def test_globs_expand_like_the_command_line(tmp_path):
+    (tmp_path / "a").mkdir()
+    for name in ("a/one.sv", "a/two.sv", "a/skip.txt"):
+        (tmp_path / name).write_text("")
+    assert tools._expand([str(tmp_path / "**" / "*.sv")]) == sorted(
+        [str(tmp_path / "a" / "one.sv"), str(tmp_path / "a" / "two.sv")])
+
+
+def test_the_run_is_isolated_and_bounded(monkeypatch):
+    import clockcross.api as api
+    seen = {}
+    real = api.check
+
+    def spy(*a, **k):
+        seen.update(k)
+        return real(*a, **k)
+    monkeypatch.setattr(api, "check", spy)
+    call(tools.cdc_check, files=[CDC], top="bad_bus")
+    assert seen["isolated"] is True and seen["resolve_links"] is False
+    assert seen["timeout"] == tools.YOSYS_SECONDS
+
+
+@pytest.mark.parametrize("args, message", [
+    ({"include_waived": "false"}, "true or false"),
+    ({"rules": ["CDC-UNSYNK"]}, "unknown rule"),
+    ({"min_severity": "fatal"}, "min_severity"),
+])
+def test_options_are_checked_before_the_design_is_read(monkeypatch, args, message):
+    import clockcross.api as api
+    monkeypatch.setattr(api, "check", lambda *a, **k: pytest.fail("analysis ran"))
+    out = call(tools.cdc_check, files=[CDC], top="bad_bus", **args)
+    assert out["ok"] is False and message in out["error"]
+
+
+def test_crossing_options_are_checked():
+    out = call(tools.cdc_crossings, files=[CDC], top="bad_bus", status="unsafe")
+    assert out["ok"] is False and "status" in out["error"]

@@ -1,8 +1,8 @@
 """clockcross tools for Hermes: clock- and reset-domain crossing checks on local RTL.
 
 The analysis is clockcross's own (``clockcross.api.check``); this module checks
-what the agent asked for, keeps the reads inside Hermes' read rules, and shapes
-the result into bounded, paged JSON.
+what the agent asked for, admits every file the design will read through Hermes'
+read rules before Yosys runs, and shapes the result into bounded, paged JSON.
 """
 
 from __future__ import annotations
@@ -12,16 +12,22 @@ import os
 import re
 import stat
 import threading
+import time
 from collections import Counter, OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 MAX_FILES = 5000
 MAX_DIRS = 200
 MAX_PAGE = 500
 DEFAULT_PAGE = 50
+MAX_LISTED = 100                # clock domains and notes returned inline
 CACHE_RESULTS = 4
+YOSYS_SECONDS = 600             # every Yosys run of one tool call together
+GLOB_ENTRIES = 200_000          # directory entries one glob may visit
+GLOB_SECONDS = 20
 SEVERITIES = ("error", "warning", "info")
 FRONTENDS = ("auto", "slang", "verilog")
+STATUSES = ("synchronized", "gray", "qualified", "violation")
 
 
 # --- Paths (same guards as Hermes' read_file) -------------------------------------
@@ -42,7 +48,7 @@ def _read_block_error(abs_path: str) -> Any:
         return f"Refusing to read {abs_path}: the read denylist check failed ({type(exc).__name__})"
 
 
-_REFUSED_ROOTS = ("/proc", "/dev")
+_REFUSED_ROOTS = ("/proc", "/dev", "/sys")
 
 
 def _under_refused_root(path: str) -> bool:
@@ -78,6 +84,79 @@ def _admit(raw: Any, name: str, want_dir: bool = False) -> str:
     return os.path.abspath(path)
 
 
+# --- Bounded wildcard expansion ----------------------------------------------------
+def _glob_regex(pattern: str) -> "re.Pattern[str]":
+    out, i = [], 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = pattern.find("]", i + 1)
+            if j < 0:
+                out.append(re.escape(c))
+                i += 1
+            else:
+                body = pattern[i + 1:j]
+                out.append("[" + ("^" + body[1:] if body.startswith("!") else body) + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("".join(out) + r"\Z", re.I if os.name == "nt" else 0)
+
+
+def _expand(patterns: Iterable[str]) -> List[str]:
+    """Like clockcross's own wildcard expansion, with a cap on files, entries and time."""
+    out: List[str] = []
+    deadline = time.monotonic() + GLOB_SECONDS
+    visited = 0
+    for raw in patterns:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("'files' entries must be non-empty strings")
+        pattern = os.path.expanduser(raw.strip())
+        if not any(ch in pattern for ch in "*?[") or os.path.exists(pattern):
+            out.append(pattern)
+            continue
+        norm = os.path.abspath(pattern).replace("\\", "/")
+        parts = norm.split("/")
+        fixed = next(i for i, p in enumerate(parts) if any(ch in p for ch in "*?["))
+        root = "/".join(parts[:fixed]) or "/"
+        if os.name == "nt" and root.endswith(":"):
+            root += "/"
+        regex = _glob_regex(norm)
+        blocked = _read_block_error(root) or _read_block_error(os.path.abspath(root))
+        if blocked:
+            raise ValueError(blocked)
+        hits = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            visited += len(dirnames) + len(filenames)
+            if visited > GLOB_ENTRIES or time.monotonic() > deadline:
+                raise ValueError(f"'{raw}' covers too much of the file system; name a narrower directory")
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            base = dirpath.replace("\\", "/").rstrip("/")
+            for name in filenames:
+                if not name.startswith(".") and regex.match(f"{base}/{name}"):
+                    hits.append(os.path.normpath(os.path.join(dirpath, name)))
+                    if len(out) + len(hits) > MAX_FILES:
+                        raise ValueError(f"more than {MAX_FILES} input files")
+        if not hits:
+            raise ValueError(f"no files match {raw}")
+        out += sorted(hits)
+    return out
+
+
+# --- Argument checks -----------------------------------------------------------------
 def _str_list(args: dict, key: str, cap: int) -> List[str]:
     v = args.get(key)
     if v is None:
@@ -112,6 +191,44 @@ def _int_arg(args: dict, key: str, default: int, cap: int, minimum: int) -> int:
     return min(v, cap)
 
 
+def _bool_arg(args: dict, key: str) -> bool:
+    v = args.get(key, False)
+    if not isinstance(v, bool):
+        raise ValueError(f"'{key}' must be true or false")
+    return v
+
+
+def _choice(args: dict, key: str, allowed: Iterable[str], default: Optional[str]) -> Optional[str]:
+    v = args.get(key, default)
+    if v is not None and v not in allowed:
+        raise ValueError(f"'{key}' must be one of {', '.join(allowed)}")
+    return v
+
+
+# --- Yosys messages ------------------------------------------------------------------
+_MODULE_MISSING = re.compile(
+    r"ERROR: Module `\\?[\w$]+' referenced in module `\\?[\w$]+' in cell `[\w$\\.\[\]]+' "
+    r"is not part of the design\.\Z")
+# The include name comes from an admitted source file.
+_INCLUDE_MISSING = re.compile(r"ERROR: Can't open include file `[^`'\n]{1,512}'!\Z")
+
+
+def _redact(log: str, reads: List[str]) -> str:
+    """Keep Yosys lines about the admitted design files, and nothing that could
+    quote another file: a message located elsewhere may carry its contents."""
+    if not log:
+        return ""
+    prefixes = {os.path.normcase(p.replace("\\", "/")) + ":" for p in reads}
+    keep = []
+    for line in log.splitlines():
+        s = line.strip()
+        head = os.path.normcase(s.replace("\\", "/"))
+        if (any(head.startswith(p) for p in prefixes) or s.startswith("hint:")
+                or _MODULE_MISSING.match(s) or _INCLUDE_MISSING.match(s)):
+            keep.append(s)
+    return "\n".join(keep[-25:])
+
+
 # --- Running clockcross ------------------------------------------------------------
 _cache: "OrderedDict[str, Any]" = OrderedDict()
 _lock = threading.Lock()
@@ -125,23 +242,29 @@ def _fingerprint(paths: List[str]) -> List[Tuple[str, int, int]]:
     return out
 
 
+class _YosysRefused(ValueError):
+    def __init__(self, message: str, log: str):
+        super().__init__(message)
+        self.log = log
+
+
 def _run(args: dict):
-    """Admit every input, run clockcross once per distinct request, return (result, fail_on)."""
-    from clockcross.api import check, expand_files
+    """Admit every input and every file the design reads, then run clockcross once
+    per distinct request; return (result, fail_on)."""
+    from clockcross import __version__
+    from clockcross.api import check
     from clockcross.config import Config, load_config
+    from clockcross.frontend import FrontendError, design_reads, yosys_command
 
     cfg = Config()
     config_path = None
     if args.get("config") is not None:
         config_path = _admit(args.get("config"), "config")
         cfg = load_config(config_path)
-    raw_files = _str_list(args, "files", MAX_FILES)
-    expanded = expand_files(raw_files or cfg.files)
+    expanded = _expand(_str_list(args, "files", MAX_FILES) or cfg.files)
     if not expanded:
         raise ValueError("Give 'files' (Verilog/SystemVerilog sources, or one Yosys JSON netlist) "
                          "or a 'config' project file that lists them.")
-    if len(expanded) > MAX_FILES:
-        raise ValueError(f"{len(expanded)} input files; at most {MAX_FILES} are accepted")
     files = [_admit(f, "files") for f in expanded]
     include_dirs = [_admit(d, "include_dirs", want_dir=True)
                     for d in _str_list(args, "include_dirs", MAX_DIRS)]
@@ -152,23 +275,37 @@ def _run(args: dict):
     top = args.get("top")
     if top is not None and not isinstance(top, str):
         raise ValueError("'top' must be a string")
-    frontend = args.get("frontend")
-    if frontend is not None and frontend not in FRONTENDS:
-        raise ValueError(f"'frontend' must be one of {', '.join(FRONTENDS)}")
+    frontend = _choice(args, "frontend", FRONTENDS, None)
     defines = _str_map(args, "defines")
     parameters = _str_map(args, "parameters")
 
+    netlist = len(files) == 1 and files[0].lower().endswith(".json")
+    if netlist:
+        reads = files
+    else:
+        reads = [_admit(p, "file read by the design")
+                 for p in design_reads(files, cfg.include_dirs + include_dirs)]
+    try:
+        yosys = [] if netlist else yosys_command()
+    except FrontendError as exc:
+        raise ValueError(str(exc)) from None
     key = json.dumps({
+        "clockcross": __version__, "yosys": yosys,
         "config": config_path and _fingerprint([config_path]),
-        "files": _fingerprint(files), "inc": include_dirs, "sdc": _fingerprint(sdc + ([cfg.sdc] if cfg.sdc else [])),
+        "reads": _fingerprint(reads), "files": files, "inc": cfg.include_dirs + include_dirs,
+        "sdc": _fingerprint(sdc + ([cfg.sdc] if cfg.sdc else [])),
         "top": top, "frontend": frontend, "defines": defines, "parameters": parameters,
     }, sort_keys=True)
     with _lock:
         if key in _cache:
             _cache.move_to_end(key)
             return _cache[key]
-    res = check(cfg, files=files, top=top, include_dirs=include_dirs, defines=defines,
-                parameters=parameters, sdc=sdc, frontend=frontend)
+    try:
+        res = check(cfg, files=files, top=top, include_dirs=include_dirs, defines=defines,
+                    parameters=parameters, sdc=sdc, frontend=frontend,
+                    resolve_links=False, isolated=True, timeout=YOSYS_SECONDS)
+    except FrontendError as exc:
+        raise _YosysRefused(str(exc), _redact(exc.log, reads)) from None
     entry = (res, cfg.fail_on)
     with _lock:
         _cache[key] = entry
@@ -185,9 +322,12 @@ def _guarded(fn):
     def handler(args: dict, **kwargs) -> str:
         try:
             return json.dumps(fn(args if isinstance(args, dict) else {}))
+        except _YosysRefused as exc:
+            return _err(str(exc), yosys_log=exc.log or (
+                "Yosys's messages name no admitted design file and are not shown; run clockcross "
+                "locally with --keep DIR to read them."))
         except Exception as exc:  # the tool contract is a JSON string, never a raise
-            log = getattr(exc, "log", "")
-            return _err(str(exc), **({"yosys_log": log[-4000:]} if log else {}))
+            return _err(str(exc))
     handler.__name__ = fn.__name__
     return handler
 
@@ -206,29 +346,34 @@ def cdc_check(args: dict) -> dict:
     from clockcross.analysis import RULES
     from clockcross.report import counts, failed, hints
 
-    res, fail_on = _run(args)
-    min_sev = args.get("min_severity", "info")
-    if min_sev not in SEVERITIES:
-        raise ValueError(f"'min_severity' must be one of {', '.join(SEVERITIES)}")
-    keep = SEVERITIES[:SEVERITIES.index(min_sev) + 1]
+    min_sev = _choice(args, "min_severity", SEVERITIES, "info")
     rules = set(_str_list(args, "rules", 50))
-    include_waived = bool(args.get("include_waived", False))
+    unknown = sorted(rules - set(RULES))
+    if unknown:
+        raise ValueError(f"unknown rule(s) {', '.join(unknown)}; rules are {', '.join(RULES)}")
+    include_waived = _bool_arg(args, "include_waived")
+    _int_arg(args, "offset", 0, 10 ** 9, 0)
+    _int_arg(args, "limit", DEFAULT_PAGE, MAX_PAGE, 1)
+    res, fail_on = _run(args)
+    keep = SEVERITIES[:SEVERITIES.index(min_sev) + 1]
     chosen = [f for f in res.findings
               if f.severity in keep and (not rules or f.rule in rules)
               and (include_waived or not f.waived)]
     page = _page([f.to_dict() for f in chosen], args)
     seen = sorted({i["rule"] for i in page["items"]})
+    domains = dict(list(res.domains.items())[:MAX_LISTED])
     return {
         "ok": True, "top": res.top, "passed": not failed(res.findings, fail_on), "fail_on": fail_on,
         "summary": counts(res.findings),
         "by_rule": dict(Counter(f.rule for f in res.findings if not f.waived)),
         "stats": res.stats,
-        "clock_domains": res.domains,
+        "clock_domains": domains,
+        "clock_domains_total": len(res.domains),
         "reset_domains": len(res.reset_domains),
         "crossings": {"clock": dict(Counter(c.status for c in res.crossings)),
                       "reset": dict(Counter(c.status for c in res.reset_crossings))},
         "hints": hints(res.findings),
-        "notes": res.notes,
+        "notes": res.notes[:MAX_LISTED],
         "findings": page,
         "rules": {r: RULES[r][1] for r in seen if r in RULES},
     }
@@ -236,11 +381,11 @@ def cdc_check(args: dict) -> dict:
 
 @_guarded
 def cdc_crossings(args: dict) -> dict:
+    kind = _choice(args, "kind", ("clock", "reset", "all"), "all")
+    status = _choice(args, "status", STATUSES, None)
+    _int_arg(args, "offset", 0, 10 ** 9, 0)
+    _int_arg(args, "limit", DEFAULT_PAGE, MAX_PAGE, 1)
     res, _ = _run(args)
-    kind = args.get("kind", "all")
-    if kind not in ("clock", "reset", "all"):
-        raise ValueError("'kind' must be clock, reset or all")
-    status = args.get("status")
     rows = []
     if kind in ("clock", "all"):
         rows += [{"kind": "clock", **c.to_dict()} for c in res.crossings]
@@ -306,7 +451,7 @@ CDC_CROSSINGS = {
     "parameters": {"type": "object", "properties": {
         **_DESIGN,
         "kind": {"type": "string", "enum": ["clock", "reset", "all"], "description": "Default all."},
-        "status": {"type": "string", "enum": ["synchronized", "gray", "qualified", "violation"],
+        "status": {"type": "string", "enum": list(STATUSES),
                    "description": "Only crossings with this handling."},
         **_PAGING,
     }},
