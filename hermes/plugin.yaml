@@ -1,0 +1,27 @@
+name: clockcross
+version: 0.1.0
+author: rodricksz4h5
+description: >-
+  Clock-domain and reset-domain crossing (CDC/RDC) checks for local Verilog and
+  SystemVerilog designs, the checks commercial CDC tools sell. cdc_check reports
+  signals that cross clocks without a synchronizer, logic or convergence in
+  front of a synchronizer, buses synchronized bit by bit without Gray coding,
+  reconvergence, asynchronous resets from another clock domain, paths between
+  reset domains, and gated or muxed clocks, with source locations and fix hints;
+  cdc_crossings lists every crossing, safe ones included. Static analysis: the
+  design is read and elaborated by Yosys, never simulated. Honours clockcross.toml
+  project files (clocks, reset order, constants, SDC, waivers with reasons).
+  Disclosure: reads the design files, include directories, project file and SDC
+  you pass (read-only; each named path is checked against Hermes' read denylist;
+  files the sources `include are read by Yosys from the include directories).
+  Runs Yosys as a subprocess in a temporary directory that is removed afterwards:
+  a native yosys from CLOCKCROSS_YOSYS or PATH if present, otherwise the
+  yowasp-yosys WebAssembly build through the current Python interpreter.
+  No network, no credentials, no background work, no self-update.
+requires_hermes: ">=0.22.0"
+license: Apache-2.0
+python_dependencies:
+  - "clockcross>=0.1.0,<0.2"
+provides_tools:
+  - cdc_check
+  - cdc_crossings
