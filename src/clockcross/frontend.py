@@ -200,8 +200,32 @@ def _errors(proc: subprocess.CompletedProcess) -> str:
     return "\n".join((marked or keep)[-25:])
 
 
+_SCRIPT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
+# Yosys splits a script line into commands at ";" and tokens at whitespace and
+# double quotes, so a value holding any of them could add its own commands.
+_SCRIPT_VALUE = re.compile(r"[^\s;\"\x00-\x1f\x7f]*\Z")
+_SCRIPT_PATH = re.compile(r"[^;\"\x00-\x1f\x7f]+\Z")
+
+
+def check_script_inputs(src: Sources, paths: Optional[List[str]] = None) -> None:
+    """Refuse names, values and paths that cannot be written into a Yosys script verbatim."""
+    if not _SCRIPT_NAME.match(src.top):
+        raise FrontendError(f"top module '{src.top}' is not a plain identifier")
+    for kind, items in (("define", src.defines), ("parameter", src.parameters)):
+        for k, v in items.items():
+            if not _SCRIPT_NAME.match(k):
+                raise FrontendError(f"{kind} name '{k}' is not a plain identifier")
+            if v is not None and not _SCRIPT_VALUE.match(str(v)):
+                raise FrontendError(
+                    f"{kind} {k}: value '{v}' contains whitespace, ';', '\"' or a control character")
+    for path in list(src.include_dirs) + list(paths if paths is not None else src.files):
+        if not _SCRIPT_PATH.match(os.path.abspath(path)):
+            raise FrontendError(f"path '{path}' contains ';', '\"' or a control character")
+
+
 def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[str]]:
     """Run Yosys; return the path of the JSON netlist and notes for the report."""
+    check_script_inputs(src)
     for f in src.files:
         if not os.path.isfile(f):
             raise FrontendError(f"source file not found: {f}")
@@ -212,6 +236,7 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
     if src.frontend not in ("auto", "slang", "verilog"):
         raise FrontendError(f"unknown frontend '{src.frontend}'")
     all_files = resolve_link_stubs(src.files)
+    check_script_inputs(src, all_files)
     needed = prune_sources(all_files, src.top)
     file_sets = [needed] if len(needed) == len(all_files) else [needed, all_files]
 
