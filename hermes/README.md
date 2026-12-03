@@ -53,13 +53,22 @@ needed.
 
 ## What it touches
 
-- Reads the design files, include directories, project file and SDC files you
-  name, read-only. Each named path is checked against Hermes' read denylist;
-  files the sources `` `include `` are read by Yosys from the include directories.
-- Runs Yosys as a subprocess in a temporary directory that is removed afterwards:
-  a native `yosys` from `CLOCKCROSS_YOSYS` or `PATH` if present, otherwise the
-  `yowasp-yosys` WebAssembly build through the current Python interpreter. Names,
-  values and paths that could add commands to the Yosys script are refused.
+- Reads, read-only, the design files, include directories, project file and SDC
+  files you name, every file the sources `` `include `` (followed the way the
+  Verilog readers resolve them) and every existing file a string literal in the
+  sources names, which covers `$readmemh` memory files. Each of these is checked
+  against Hermes' read denylist before Yosys starts; an `` `include `` whose
+  name comes from a macro is refused. Yosys messages are returned only when they
+  point at one of these files.
+- Runs Yosys as a subprocess with a minimal environment, no stdin and a
+  10-minute budget for one call, in a temporary directory that is removed
+  afterwards: a native `yosys` from `CLOCKCROSS_YOSYS` (an absolute path) or an
+  absolute `PATH` entry if present, otherwise the `yowasp-yosys` WebAssembly build
+  through the current Python interpreter. Names, values and paths that could add
+  commands to the Yosys script or its command file are refused, and Git
+  symbolic-link stubs are not followed.
+- The WebAssembly build keeps a compiled cache of about 360 MB in the user cache
+  directory (`YoWASP`), created on first use.
 - No network, no credentials, no background work, no self-update.
 
 ## Limits

@@ -11,13 +11,17 @@ description: >-
   cdc_crossings lists every crossing, safe ones included. Static analysis: the
   design is read and elaborated by Yosys, never simulated. Honours clockcross.toml
   project files (clocks, reset order, constants, SDC, waivers with reasons).
-  Disclosure: reads the design files, include directories, project file and SDC
-  you pass (read-only; each named path is checked against Hermes' read denylist;
-  files the sources `include are read by Yosys from the include directories).
-  Runs Yosys as a subprocess in a temporary directory that is removed afterwards:
-  a native yosys from CLOCKCROSS_YOSYS or PATH if present, otherwise the
-  yowasp-yosys WebAssembly build through the current Python interpreter.
-  No network, no credentials, no background work, no self-update.
+  Disclosure: reads, read-only, the design files, include directories, project
+  file and SDC files you name, plus every file the sources `include and every
+  existing file a string literal names (memory files for $readmemh); each of
+  these is checked against Hermes' read denylist before Yosys starts, and Yosys
+  messages are returned only for those files. Runs Yosys as a subprocess with a
+  minimal environment, no stdin and a 10-minute budget, in a temporary directory
+  that is removed afterwards: a native yosys from CLOCKCROSS_YOSYS (absolute
+  path) or an absolute PATH entry if present, otherwise the yowasp-yosys
+  WebAssembly build through the current Python interpreter, which keeps a
+  compiled cache of about 360 MB in the user cache directory (YoWASP). No
+  network, no credentials, no background work, no self-update.
 requires_hermes: ">=0.22.0"
 license: Apache-2.0
 python_dependencies:
