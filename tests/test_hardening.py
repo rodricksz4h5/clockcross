@@ -172,6 +172,8 @@ def test_without_isolation_the_computed_memory_file_is_read():
     import pathlib
     import tempfile
     from conftest import CACHE
+    if os.name != "nt" and os.path.abspath(CACHE).startswith("/tmp/"):
+        pytest.skip("the checkout is under /tmp, which this test needs to avoid")
     os.makedirs(CACHE, exist_ok=True)
     base = pathlib.Path(tempfile.mkdtemp(dir=CACHE))
     try:
