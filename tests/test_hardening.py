@@ -215,3 +215,31 @@ def test_a_file_first_seen_as_a_string_is_still_scanned_for_includes(tmp_path):
     (tmp_path / "a.sv").write_text('module a; localparam string S = "b.sv"; endmodule\n')
     reads = design_reads([str(tmp_path / "a.sv"), str(tmp_path / "b.sv")], [])
     assert str(tmp_path / "defs.svh") in reads
+
+
+def test_isolated_env_keeps_the_architecture_wasmtime_needs(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROCESSOR_ARCHITECTURE", "AMD64")
+    assert frontend._isolated_env(str(tmp_path))["PROCESSOR_ARCHITECTURE"] == "AMD64"
+
+
+def test_an_isolated_run_of_a_normal_design_succeeds(tmp_path):
+    # The leak tests accept a failed run, so check that the sandbox reads a design at all.
+    result = check(files=[os.path.join(DESIGNS, "cdc.sv")], top="bad_bus", isolated=True,
+                   keep_dir=str(tmp_path / "work"))
+    assert "CDC-BUS" in {f.rule for f in result.findings}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the /tmp mount is a POSIX path")
+def test_a_design_under_tmp_is_read_with_the_webassembly_yosys(monkeypatch):
+    import tempfile
+    monkeypatch.delenv("CLOCKCROSS_YOSYS", raising=False)
+    monkeypatch.setattr(frontend, "_which_on_path", lambda name: None)
+    d = tempfile.mkdtemp(dir="/tmp")
+    try:
+        src = os.path.join(d, "cdc.sv")
+        shutil.copy(os.path.join(DESIGNS, "cdc.sv"), src)
+        result = check(files=[src], top="bad_bus", keep_dir=os.path.join(d, "work"))
+        assert any(f.rule == "CDC-BUS" for f in result.findings)
+        assert any(os.path.basename(d) in f.src_loc + f.dst_loc for f in result.findings)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)

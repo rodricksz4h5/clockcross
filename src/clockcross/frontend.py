@@ -1,6 +1,7 @@
 """Turn Verilog / SystemVerilog sources into a flattened Yosys JSON netlist."""
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import shutil
@@ -346,7 +347,10 @@ def _verilog_script(src: Sources, files: Optional[List[str]] = None) -> List[str
 # environment; anything else (tokens, keys) stays out of an isolated run.
 _ISOLATED_ENV = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
                  "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "XDG_CACHE_HOME",
-                 "LANG", "LC_ALL", "PYTHONHOME", "PYTHONPATH", "YOWASP_CACHE_DIR")
+                 "LANG", "LC_ALL", "PYTHONHOME", "PYTHONPATH", "YOWASP_CACHE_DIR",
+                 # platform.machine() reads these on Windows before Python 3.12, and
+                 # wasmtime refuses to start when it cannot name the architecture.
+                 "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432")
 
 
 def _isolated_env(workdir: str) -> Dict[str, str]:
@@ -414,6 +418,15 @@ def check_script_inputs(src: Sources, paths: Optional[List[str]] = None) -> None
             raise FrontendError(f"path '{path}' contains ';', '\"', '$' or a control character")
 
 
+def _hidden_by_yowasp_tmp(src: Sources) -> bool:
+    if os.name == "nt":
+        return False
+    paths = [os.path.abspath(p) for p in list(src.files) + list(src.include_dirs)]
+    if not any(p == "/tmp" or p.startswith("/tmp/") for p in paths):
+        return False
+    return yosys_command() == _yowasp_command()
+
+
 def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[str]]:
     """Run Yosys; return the path of the JSON netlist and notes for the report."""
     check_script_inputs(src)
@@ -422,6 +435,10 @@ def synthesize(src: Sources, keep_dir: Optional[str] = None) -> Tuple[str, List[
             raise FrontendError(f"source file not found: {f}")
     workdir = keep_dir or tempfile.mkdtemp(prefix="clockcross_")
     os.makedirs(workdir, exist_ok=True)
+    if not src.isolated and _hidden_by_yowasp_tmp(src):
+        # The WebAssembly build mounts its own temporary directory at /tmp, which
+        # hides a design kept there; reading it through copies works around that.
+        src = dataclasses.replace(src, isolated=True)
     if not src.isolated:
         return _synthesize(src, workdir)
     reads = list(src.reads) if src.reads is not None else design_reads(src.files, src.include_dirs)
