@@ -165,13 +165,28 @@ def test_isolated_yosys_sees_only_the_admitted_files(tmp_path, name, source, fro
     assert all(os.path.basename(c) == "leak.sv" for c in copies)
 
 
-def test_without_isolation_the_computed_memory_file_is_read(tmp_path):
+def test_without_isolation_the_computed_memory_file_is_read():
     # The same design read normally does pick up the file, so the test above
-    # is checking a real read path.
-    src = _leak_design(tmp_path, _LEAKS[2][1])
-    work = str(tmp_path / "work")
-    check(files=[src], top="leak", frontend="verilog", keep_dir=work)
-    assert _seen_by_yosys(work)
+    # is checking a real read path.  Kept out of /tmp, which the WebAssembly
+    # Yosys reads through copies.
+    import pathlib
+    import tempfile
+    from conftest import CACHE
+    os.makedirs(CACHE, exist_ok=True)
+    base = pathlib.Path(tempfile.mkdtemp(dir=CACHE))
+    try:
+        src = _leak_design(base, _LEAKS[2][1])
+        work = str(base / "work")
+        check(files=[src], top="leak", frontend="verilog", keep_dir=work)
+        assert _seen_by_yosys(work)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_the_demo_reports_both_seeded_mistakes():
+    demo = os.path.join(os.path.dirname(DESIGNS), "..", "examples", "demo.sv")
+    result = check(files=[demo], top="demo")
+    assert {"CDC-BUS", "CDC-UNSYNC"} <= {f.rule for f in result.findings}
 
 
 def test_design_reads_admits_each_file_before_opening_it(tmp_path, monkeypatch):

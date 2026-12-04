@@ -24,7 +24,7 @@ listed below in a few seconds each on a laptop (half a minute for the largest).
 
 ```
 $ clockcross examples/demo.sv --top demo
-clockcross 0.1.0  top: demo  (14 cells, 18 storage bits)
+clockcross 0.1.0  top: demo  (13 cells, 18 storage bits)
 
 Clock domains (2)
   clk_a  6 flop bits
@@ -35,6 +35,9 @@ Crossings (3)
     busy_a   ->  busy_b      violation     CDC-UNSYNC
     count_a  ->  count_meta  violation     CDC-BUS
     start_a  ->  start_meta  synchronized  2-flop synchronizer
+
+Reset domains (1)
+  rst_a_n  6 flop bits in clk_a
 
 Findings: 2 error(s), 0 warning(s), 1 note(s)
 

@@ -45,5 +45,5 @@ module demo (
   end
 
   // 3. Wrong: no synchronizer at all.
-  always_ff @(posedge clk_b) busy_b <= busy_a & started_b;
+  always_ff @(posedge clk_b) busy_b <= busy_a;
 endmodule
