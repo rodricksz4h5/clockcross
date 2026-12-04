@@ -8,3 +8,4 @@ dist/
 corpus/work/
 tests/.netlists/
 CATALOG-ENTRY*
+uv.lock

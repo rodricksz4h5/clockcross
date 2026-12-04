@@ -14,15 +14,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - run: pip install -e .[dev]
-      - run: pytest -q
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run --python ${{ matrix.python }} --extra dev pytest -q
       - name: The demo must fail, with both seeded mistakes reported
         shell: bash
         run: |
           set +e
-          clockcross examples/demo.sv --top demo -f json -o demo.json
+          uv run --python ${{ matrix.python }} clockcross examples/demo.sv --top demo -f json -o demo.json
           test $? -eq 1 || exit 1
-          python -c "import json; r={f['rule'] for f in json.load(open('demo.json'))['findings']}; assert {'CDC-BUS','CDC-UNSYNC'} <= r, r"
+          uv run --python ${{ matrix.python }} python -c "import json; r={f['rule'] for f in json.load(open('demo.json'))['findings']}; assert {'CDC-BUS','CDC-UNSYNC'} <= r, r"
